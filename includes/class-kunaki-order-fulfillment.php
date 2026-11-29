@@ -132,9 +132,15 @@ class Kunaki_Order_Fulfillment {
 	 *
 	 * @param WC_Order $order           WooCommerce order with no Kunaki record.
 	 * @param bool     $waited_too_long Whether it was paid too long ago to send without a person.
-	 * @return string 'sent' if it was handed to the retry cron, 'held' if it waits for a click.
+	 * @return string 'sent' if it was handed to the retry cron, 'held' if it waits for a click,
+	 *                '' if it has no discs to send (none on it, or all refunded) and was left alone.
 	 */
 	public function record_missed_order( $order, $waited_too_long ) {
+		list( $kunaki_products ) = $this->get_kunaki_products( $order );
+		if ( empty( $kunaki_products ) ) {
+			return '';
+		}
+
 		if ( '' === $this->get_shipping_description( $order ) ) {
 			// The message says what Retry will do; the flag records that it has.
 			$order->update_meta_data( self::META_NEEDS_SHIPPING, 'yes' );
@@ -286,10 +292,13 @@ class Kunaki_Order_Fulfillment {
 		}
 
 		// Collect Kunaki products from the order.
-		list( $kunaki_products, $has_non_kunaki ) = $this->get_kunaki_products( $order );
+		list( $kunaki_products, $has_non_kunaki, $refunded_out ) = $this->get_kunaki_products( $order );
 
 		if ( empty( $kunaki_products ) ) {
 			Kunaki_Logger::debug( 'No Kunaki products found, skipping.', array( 'order_id' => $order_id ) );
+			if ( $refunded_out ) {
+				$this->clear_failure_of_refunded_order( $order );
+			}
 			return;
 		}
 
@@ -563,13 +572,25 @@ class Kunaki_Order_Fulfillment {
 			return new \WP_Error( 'already_submitted', __( 'Order already submitted to Kunaki.', 'kunaki-woocommerce' ) );
 		}
 
+		// An order can wait days before this click, and its discs may have been
+		// refunded in that time. With none left there is nothing to send: say
+		// so, and take it off the failure lists. Before the declined order's
+		// details are cleared below, which this must not save.
+		list( $kunaki_products, , $refunded_out ) = $this->get_kunaki_products( $order );
+		if ( $refunded_out ) {
+			$this->clear_failure_of_refunded_order( $order );
+			return new \WP_Error(
+				'nothing_to_send',
+				__( 'Every Kunaki disc on this order has been refunded, so there is nothing to send to Kunaki.', 'kunaki-woocommerce' )
+			);
+		}
+
 		// An order with no Kunaki shipping choice, whose stored message has said
 		// what Retry will do: this click accepts the cheapest option. It is looked
 		// up before anything on the order changes, so a failed lookup leaves the
 		// order and its failure record exactly as they were.
 		$chosen = null;
 		if ( 'yes' === $order->get_meta( self::META_NEEDS_SHIPPING ) && '' === $this->get_shipping_description( $order, false ) ) {
-			list( $kunaki_products ) = $this->get_kunaki_products( $order );
 			if ( ! empty( $kunaki_products ) ) {
 				$chosen = $this->choose_cheapest_shipping( $order, $kunaki_products );
 				if ( is_wp_error( $chosen ) ) {
@@ -888,12 +909,21 @@ class Kunaki_Order_Fulfillment {
 	/**
 	 * Collect the Kunaki products on an order, with quantities summed per Kunaki ID.
 	 *
+	 * Refunded quantities are left out. Kunaki manufactures and bills whatever
+	 * it is sent, and an order can wait days between payment and submission
+	 * (a failure, or the plugin being inactive), which is when discs get
+	 * refunded. A refund that only lowers a line's amount, with no quantity,
+	 * does not change what is sent.
+	 *
 	 * @param WC_Order $order WooCommerce order.
-	 * @return array The products keyed by Kunaki ID, then whether the order has other items too.
+	 * @return array The products keyed by Kunaki ID, then whether the order has
+	 *               other items too, then whether it has Kunaki items of which
+	 *               every one has been refunded.
 	 */
 	private function get_kunaki_products( $order ) {
 		$kunaki_products = array();
 		$has_non_kunaki  = false;
+		$has_kunaki_item = false;
 
 		foreach ( $order->get_items() as $item ) {
 			$kunaki_id = Kunaki_Product_Meta::get_kunaki_id_for_item( $item->get_product_id(), $item->get_variation_id() );
@@ -903,17 +933,74 @@ class Kunaki_Order_Fulfillment {
 				continue;
 			}
 
+			$has_kunaki_item = true;
+
+			// WooCommerce gives the refunded quantity of a line as a negative number.
+			$quantity = (int) $item->get_quantity() + (int) $order->get_qty_refunded_for_item( $item->get_id() );
+			if ( $quantity < 1 ) {
+				continue;
+			}
+
 			if ( isset( $kunaki_products[ $kunaki_id ] ) ) {
-				$kunaki_products[ $kunaki_id ]['quantity'] += $item->get_quantity();
+				$kunaki_products[ $kunaki_id ]['quantity'] += $quantity;
 			} else {
 				$kunaki_products[ $kunaki_id ] = array(
 					'product_id' => $kunaki_id,
-					'quantity'   => $item->get_quantity(),
+					'quantity'   => $quantity,
 				);
 			}
 		}
 
-		return array( $kunaki_products, $has_non_kunaki );
+		return array( $kunaki_products, $has_non_kunaki, $has_kunaki_item && empty( $kunaki_products ) );
+	}
+
+	/**
+	 * Take an order whose discs have all been refunded off the failure lists.
+	 *
+	 * Nothing will ever be sent for it. Left as it was, it would stay under
+	 * "Retrying automatically" for good: each retry would find nothing to send
+	 * and leave the record alone.
+	 *
+	 * @param WC_Order $order WooCommerce order with no discs left to send.
+	 */
+	private function clear_failure_of_refunded_order( $order ) {
+		$had_record = false;
+		foreach ( array(
+			self::META_FULFILLMENT_ERROR,
+			self::META_FULFILLMENT_FAILED,
+			self::META_FULFILLMENT_ATTEMPTS,
+			self::META_FULFILLMENT_EXHAUSTED,
+			self::META_FULFILLMENT_LAST_ERROR,
+		) as $key ) {
+			if ( '' !== (string) $order->get_meta( $key ) ) {
+				$had_record = true;
+				$order->delete_meta_data( $key );
+			}
+		}
+
+		if ( ! $had_record ) {
+			return;
+		}
+
+		try {
+			$order->save_meta_data();
+		} catch ( \Throwable $e ) {
+			// Still listed. The next retry or click tries again.
+			Kunaki_Logger::error( 'Could not clear the failure record of a refunded order.', array( 'order_id' => $order->get_id(), 'error' => $e->getMessage() ) );
+			return;
+		}
+
+		global $wpdb;
+		$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_failed_' . $order->get_id() ) );
+
+		try {
+			$order->add_order_note(
+				__( 'Every Kunaki disc on this order has been refunded, so nothing will be sent to Kunaki.', 'kunaki-woocommerce' ),
+				false
+			);
+		} catch ( \Throwable $_ ) {
+			// Best effort. The record itself is cleared.
+		}
 	}
 
 	/**

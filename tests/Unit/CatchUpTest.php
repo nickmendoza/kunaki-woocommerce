@@ -720,6 +720,9 @@ class CatchUpTest extends KunakiTestCase {
 		$cases = array(
 			'no longer processing'     => array( array( 'status' => 'completed' ) ),
 			'no Kunaki items'          => array( array( 'kunaki_id' => '' ) ),
+			// Refunded while the plugin was off. Nothing is left to send.
+			'its only disc refunded'   => array( array( 'refunded' => -1 ) ),
+			'all three discs refunded' => array( array( 'quantity' => 3, 'refunded' => -3 ) ),
 			'no paid date'             => array( array( 'paid' => null ) ),
 			'durable submitted marker' => array( array( 'row' => '_kunaki_submitted_100' ) ),
 			'durable failed marker'    => array( array( 'row' => '_kunaki_failed_100' ) ),
@@ -1016,7 +1019,7 @@ class CatchUpTest extends KunakiTestCase {
 	 * the scan (through the real fulfillment class) wrote.
 	 *
 	 * @param int   $id       Order ID.
-	 * @param array $setup    status, paid (timestamp or null), kunaki_shipping (bool), kunaki_id, meta.
+	 * @param array $setup    status, paid (timestamp or null), kunaki_shipping (bool), kunaki_id, quantity, refunded, meta.
 	 * @param bool  $in_query Whether to add the ID to the paid-date query result.
 	 */
 	private function add_order( $id, array $setup = array(), $in_query = true ) {
@@ -1025,6 +1028,8 @@ class CatchUpTest extends KunakiTestCase {
 			'paid'            => time() - HOUR_IN_SECONDS,
 			'kunaki_shipping' => true,
 			'kunaki_id'       => 'PXZZ111111',
+			'quantity'        => 1,
+			'refunded'        => 0,
 			'meta'            => array(),
 		);
 		$test             = $this;
@@ -1033,6 +1038,8 @@ class CatchUpTest extends KunakiTestCase {
 		$item = Mockery::mock( 'WC_Order_Item_Product' );
 		$item->shouldReceive( 'get_product_id' )->andReturn( '' === $setup['kunaki_id'] ? 43 : 42 );
 		$item->shouldReceive( 'get_variation_id' )->andReturn( 0 );
+		$item->shouldReceive( 'get_quantity' )->andReturn( $setup['quantity'] );
+		$item->shouldReceive( 'get_id' )->andReturn( 7 );
 
 		$shipping = array();
 		if ( $setup['kunaki_shipping'] ) {
@@ -1056,6 +1063,8 @@ class CatchUpTest extends KunakiTestCase {
 		$order->shouldReceive( 'get_id' )->andReturn( $id );
 		$order->shouldReceive( 'get_status' )->andReturn( $setup['status'] );
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
+		// WooCommerce gives a refunded quantity as a negative number.
+		$order->shouldReceive( 'get_qty_refunded_for_item' )->with( 7 )->andReturn( $setup['refunded'] );
 		$order->shouldReceive( 'get_shipping_methods' )->andReturn( $shipping );
 		$order->shouldReceive( 'get_date_paid' )->andReturn( $paid );
 		$order->shouldReceive( 'get_meta' )->andReturnUsing( function ( $key ) use ( $test, $id ) {

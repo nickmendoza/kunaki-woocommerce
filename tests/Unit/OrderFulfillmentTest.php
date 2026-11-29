@@ -13,9 +13,17 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	/** @var Kunaki_Order_Fulfillment */
 	private $fulfillment;
 
+	/** @var int How many times create_waiting_order()'s order had its meta saved. */
+	public $meta_saves = 0;
+
+	/** @var bool Whether saving that order's meta throws. */
+	public $meta_save_throws = false;
+
 	protected function set_up() {
 		parent::set_up();
-		$this->fulfillment = new Kunaki_Order_Fulfillment();
+		$this->fulfillment      = new Kunaki_Order_Fulfillment();
+		$this->meta_saves       = 0;
+		$this->meta_save_throws = false;
 
 		Functions\when( 'wc_get_logger' )->justReturn(
 			Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing()
@@ -322,6 +330,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
 		$item->shouldReceive( 'get_variation_id' )->andReturn( 43 );
 		$item->shouldReceive( 'get_quantity' )->andReturn( 1 );
+		$item->shouldReceive( 'get_id' )->andReturn( 11 );
 
 		$order = $this->create_submittable_order( array( $item ) );
 
@@ -396,11 +405,13 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$item_kunaki->shouldReceive( 'get_product_id' )->andReturn( 42 );
 		$item_kunaki->shouldReceive( 'get_variation_id' )->andReturn( 0 );
 		$item_kunaki->shouldReceive( 'get_quantity' )->andReturn( 1 );
+		$item_kunaki->shouldReceive( 'get_id' )->andReturn( 12 );
 
 		$item_other = Mockery::mock( 'WC_Order_Item_Product' );
 		$item_other->shouldReceive( 'get_product_id' )->andReturn( 99 );
 		$item_other->shouldReceive( 'get_variation_id' )->andReturn( 0 );
 		$item_other->shouldReceive( 'get_quantity' )->andReturn( 1 );
+		$item_other->shouldReceive( 'get_id' )->andReturn( 13 );
 
 		$order = $this->create_submittable_order( array( $item_kunaki, $item_other ) );
 
@@ -460,11 +471,13 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$item1->shouldReceive( 'get_product_id' )->andReturn( 42 );
 		$item1->shouldReceive( 'get_variation_id' )->andReturn( 0 );
 		$item1->shouldReceive( 'get_quantity' )->andReturn( 2 );
+		$item1->shouldReceive( 'get_id' )->andReturn( 14 );
 
 		$item2 = Mockery::mock( 'WC_Order_Item_Product' );
 		$item2->shouldReceive( 'get_product_id' )->andReturn( 43 );
 		$item2->shouldReceive( 'get_variation_id' )->andReturn( 0 );
 		$item2->shouldReceive( 'get_quantity' )->andReturn( 3 );
+		$item2->shouldReceive( 'get_id' )->andReturn( 15 );
 
 		$order = $this->create_submittable_order( array( $item1, $item2 ) );
 
@@ -577,12 +590,14 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
 			$item->shouldReceive( 'get_variation_id' )->andReturn( 0 );
 			$item->shouldReceive( 'get_quantity' )->andReturn( 1 );
+			$item->shouldReceive( 'get_id' )->andReturn( 16 );
 			$items = array( $item );
 		}
 
 		$order = $this->create_order_mock();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
 		$order->shouldReceive( 'get_items' )->andReturn( $items );
+		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
 		$this->mock_wpdb_lock( true );
 
@@ -658,11 +673,13 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
 		$item->shouldReceive( 'get_variation_id' )->andReturn( 0 );
 		$item->shouldReceive( 'get_quantity' )->andReturn( 1 );
+		$item->shouldReceive( 'get_id' )->andReturn( 17 );
 
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
+		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
 		Functions\expect( 'wc_get_order' )->with( 100 )->andReturn( $order );
 		Functions\expect( 'get_post_meta' )->with( 42, '_kunaki_product_id', true )->andReturn( 'PXZZ111111' );
@@ -717,11 +734,13 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
 		$item->shouldReceive( 'get_variation_id' )->andReturn( 0 );
 		$item->shouldReceive( 'get_quantity' )->andReturn( 1 );
+		$item->shouldReceive( 'get_id' )->andReturn( 18 );
 
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
+		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
 		Functions\expect( 'wc_get_order' )->with( 100 )->andReturn( $order );
 		Functions\expect( 'get_post_meta' )->with( 42, '_kunaki_product_id', true )->andReturn( 'PXZZ111111' );
@@ -1052,6 +1071,168 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->assertArrayNotHasKey( 'kunaki_wc_catch_up_notice', $options );
 	}
 
+	// --- Refunded discs ---
+
+	/**
+	 * @dataProvider refunded_lines
+	 */
+	public function test_refunded_discs_are_not_sent( array $lines, array $expected_products, $all_items ) {
+		$meta     = new \ArrayObject();
+		$notes    = new \ArrayObject();
+		$order    = $this->create_order_with_refunds( $lines, $meta, $notes );
+		$requests = $this->capture_kunaki_requests();
+		$this->stub_options( array() );
+		$this->mock_wpdb_lock( true );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertCount( 1, $requests );
+		preg_match_all( '#<Product><ProductId>([^<]+)</ProductId><Quantity>(\d+)</Quantity></Product>#', $requests[0], $sent, PREG_SET_ORDER );
+		$this->assertSame(
+			$expected_products,
+			array_map( function ( $match ) {
+				return array( $match[1], (int) $match[2] );
+			}, $sent )
+		);
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		// A disc line that was refunded is not an item someone else has to ship.
+		$this->assertSame( $all_items, $meta['_kunaki_all_items'] );
+	}
+
+	public function refunded_lines() {
+		// Each line: product, quantity ordered, quantity refunded (negative, as WooCommerce gives it).
+		return array(
+			'one of three copies refunded'              => array( array( array( 42, 3, -1 ) ), array( array( 'PXZZ111111', 2 ) ), 'yes' ),
+			'one disc refunded in full, another not'    => array( array( array( 42, 1, -1 ), array( 43, 2, 0 ) ), array( array( 'PXZZ222222', 2 ) ), 'yes' ),
+			'two lines of one disc, one part refunded'  => array( array( array( 42, 2, -1 ), array( 45, 3, 0 ) ), array( array( 'PXZZ111111', 4 ) ), 'yes' ),
+			'two lines of one disc, one refunded whole' => array( array( array( 42, 2, -2 ), array( 45, 3, 0 ) ), array( array( 'PXZZ111111', 3 ) ), 'yes' ),
+			'a refunded item that is not a disc'        => array( array( array( 42, 2, 0 ), array( 99, 1, -1 ) ), array( array( 'PXZZ111111', 2 ) ), 'no' ),
+			'nothing refunded'                          => array( array( array( 42, 2, 0 ) ), array( array( 'PXZZ111111', 2 ) ), 'yes' ),
+		);
+	}
+
+	/**
+	 * @dataProvider failure_records_of_refunded_orders
+	 */
+	public function test_order_whose_discs_were_all_refunded_is_not_sent_and_leaves_the_failure_lists( array $record, array $left ) {
+		// Still Processing because of its other item. It was waiting (for a
+		// retry, or for a click) when its discs were refunded.
+		$meta     = new \ArrayObject( $record );
+		$notes    = new \ArrayObject();
+		$order    = $this->create_order_with_refunds( array( array( 42, 2, -2 ), array( 99, 1, 0 ) ), $meta, $notes );
+		$requests = $this->capture_kunaki_requests();
+		$this->stub_options( array() );
+		$rows                             = $this->mock_wpdb_with_rows();
+		$rows->rows['_kunaki_failed_100'] = 'Connection timed out';
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertCount( 0, $requests );
+		// Nothing will ever be sent for it. Left as it was, it would be listed
+		// as failed, and retried, for good.
+		$this->assertSame( $left, $meta->getArrayCopy() );
+		$this->assertSame( 1, $this->meta_saves );
+		$this->assertArrayNotHasKey( '_kunaki_failed_100', $rows->rows );
+		$this->assertStringContainsString( 'Every Kunaki disc on this order has been refunded', implode( "\n", (array) $notes ) );
+		// The submission lock is released.
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $rows->rows );
+	}
+
+	public function failure_records_of_refunded_orders() {
+		return array(
+			'retrying automatically' => array(
+				array(
+					'_kunaki_fulfillment_error'     => 'Connection timed out',
+					'_kunaki_fulfillment_failed_at' => '2026-01-15T10:00:00+00:00',
+					'_kunaki_fulfillment_attempts'  => '2',
+				),
+				array(),
+			),
+			'held for a click'       => array(
+				array(
+					'_kunaki_fulfillment_exhausted'  => 'yes',
+					'_kunaki_fulfillment_last_error' => 'Paid while the plugin was inactive.',
+					'_kunaki_fulfillment_failed_at'  => '2026-01-15T10:00:00+00:00',
+					'_kunaki_needs_shipping'         => 'yes',
+				),
+				// Not part of the failure record.
+				array( '_kunaki_needs_shipping' => 'yes' ),
+			),
+		);
+	}
+
+	public function test_order_whose_discs_were_all_refunded_and_that_never_failed_is_left_untouched() {
+		$meta     = new \ArrayObject();
+		$notes    = new \ArrayObject();
+		$order    = $this->create_order_with_refunds( array( array( 42, 1, -1 ), array( 99, 1, 0 ) ), $meta, $notes );
+		$requests = $this->capture_kunaki_requests();
+		$this->stub_options( array() );
+		$this->mock_wpdb_lock( true );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertCount( 0, $requests );
+		$this->assertSame( array(), $meta->getArrayCopy() );
+		$this->assertSame( 0, $this->meta_saves );
+		$this->assertCount( 0, $notes );
+	}
+
+	public function test_order_with_no_disc_products_keeps_its_failure_record() {
+		// Its product is no longer linked to Kunaki. That can be put back, so
+		// the record stays, as it did before refunds were looked at.
+		$record   = array( '_kunaki_fulfillment_error' => 'Connection timed out', '_kunaki_fulfillment_attempts' => '1' );
+		$meta     = new \ArrayObject( $record );
+		$notes    = new \ArrayObject();
+		$order    = $this->create_order_with_refunds( array( array( 99, 1, 0 ) ), $meta, $notes );
+		$requests = $this->capture_kunaki_requests();
+		$this->stub_options( array() );
+		$this->mock_wpdb_lock( true );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertCount( 0, $requests );
+		$this->assertSame( $record, $meta->getArrayCopy() );
+		$this->assertSame( 0, $this->meta_saves );
+	}
+
+	public function test_refunded_order_whose_record_cannot_be_cleared_stays_listed_for_the_next_try() {
+		$this->meta_save_throws = true;
+		$meta                   = new \ArrayObject( array( '_kunaki_fulfillment_error' => 'Connection timed out' ) );
+		$notes                  = new \ArrayObject();
+		$order                  = $this->create_order_with_refunds( array( array( 42, 1, -1 ) ), $meta, $notes );
+		$this->capture_kunaki_requests();
+		$this->stub_options( array() );
+		$rows                             = $this->mock_wpdb_with_rows();
+		$rows->rows['_kunaki_failed_100'] = 'Connection timed out';
+
+		// Nothing is thrown at the retry cron.
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// The durable marker is what brings the record back, so it stays.
+		$this->assertArrayHasKey( '_kunaki_failed_100', $rows->rows );
+		$this->assertCount( 0, $notes );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $rows->rows );
+	}
+
+	public function test_missed_order_whose_discs_were_all_refunded_is_left_alone() {
+		// Paid while the plugin was inactive, and refunded before it came back.
+		$order = $this->create_missed_order( true, true, 2, -2 );
+		$order->shouldNotReceive( 'update_meta_data' );
+		$order->shouldNotReceive( 'save_meta_data' );
+		$order->shouldNotReceive( 'add_order_note' );
+
+		$this->assertSame( '', $this->fulfillment->record_missed_order( $order, true ) );
+	}
+
+	public function test_missed_order_with_no_discs_is_left_alone() {
+		$order = $this->create_missed_order( true );
+		Functions\when( 'get_post_meta' )->justReturn( '' );
+		$order->shouldNotReceive( 'update_meta_data' );
+		$order->shouldNotReceive( 'save_meta_data' );
+
+		$this->assertSame( '', $this->fulfillment->record_missed_order( $order, false ) );
+	}
+
 	/**
 	 * Options kept in memory. Anything not set returns the default asked for.
 	 *
@@ -1093,12 +1274,78 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			unset( $meta[ $key ] );
 		} );
 		$order->shouldReceive( 'save' )->andReturn( 100 );
-		$order->shouldReceive( 'save_meta_data' )->andReturn( null );
+		$test = $this;
+		$order->shouldReceive( 'save_meta_data' )->andReturnUsing( function () use ( $test ) {
+			if ( $test->meta_save_throws ) {
+				throw new \RuntimeException( 'DB down' );
+			}
+			$test->meta_saves++;
+		} );
 		$order->shouldReceive( 'add_order_note' )->andReturnUsing( function ( $note ) use ( $notes ) {
 			$notes[] = $note;
 			return 1;
 		} );
 		return $order;
+	}
+
+	/**
+	 * Order 100 with product lines that can be part or fully refunded, ready to
+	 * be submitted.
+	 *
+	 * Products 42 and 45 are the same disc, 43 is another, anything else is not
+	 * a disc.
+	 *
+	 * @param array        $lines One array per line: product ID, quantity ordered, quantity
+	 *                            refunded as WooCommerce gives it (0 or negative).
+	 * @param \ArrayObject $meta  The order's meta, including what the code under test writes.
+	 * @param \ArrayObject $notes Order notes added.
+	 */
+	private function create_order_with_refunds( array $lines, \ArrayObject $meta, \ArrayObject $notes ) {
+		$order    = $this->create_waiting_order( $meta, $notes );
+		$items    = array();
+		$refunded = array();
+		foreach ( $lines as $index => $line ) {
+			list( $product_id, $quantity, $refunded_quantity ) = $line;
+			$item = Mockery::mock( 'WC_Order_Item_Product' );
+			$item->shouldReceive( 'get_product_id' )->andReturn( $product_id );
+			$item->shouldReceive( 'get_variation_id' )->andReturn( 0 );
+			$item->shouldReceive( 'get_quantity' )->andReturn( $quantity );
+			$item->shouldReceive( 'get_id' )->andReturn( 500 + $index );
+			$items[]                  = $item;
+			$refunded[ 500 + $index ] = $refunded_quantity;
+		}
+		$order->shouldReceive( 'get_items' )->andReturn( $items );
+		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturnUsing( function ( $item_id ) use ( $refunded ) {
+			return $refunded[ $item_id ];
+		} );
+		$this->setup_shipping_methods_on_order( $order );
+		$this->setup_address_on_order( $order );
+
+		Functions\when( 'wc_get_order' )->justReturn( $order );
+		Functions\when( 'get_post_meta' )->alias( function ( $id, $key ) {
+			$discs = array( 42 => 'PXZZ111111', 45 => 'PXZZ111111', 43 => 'PXZZ222222' );
+			return '_kunaki_product_id' === $key && isset( $discs[ $id ] ) ? $discs[ $id ] : '';
+		} );
+
+		return $order;
+	}
+
+	/**
+	 * Let requests to Kunaki succeed, and keep their bodies.
+	 *
+	 * @return \ArrayObject The request bodies, in the order sent.
+	 */
+	private function capture_kunaki_requests() {
+		$requests = new \ArrayObject();
+		Functions\when( 'wp_remote_post' )->alias( function ( $url, $args ) use ( $requests ) {
+			$requests[] = (string) $args['body'];
+			return array( 'body' => '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>KUN777</OrderId></Response>' );
+		} );
+		Functions\when( 'wp_remote_retrieve_response_code' )->justReturn( 200 );
+		Functions\when( 'wp_remote_retrieve_body' )->alias( function ( $response ) {
+			return $response['body'];
+		} );
+		return $requests;
 	}
 
 	public function test_successful_submission_clears_failure_meta() {
@@ -1159,6 +1406,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
 		$item->shouldReceive( 'get_variation_id' )->andReturn( 0 );
 		$item->shouldReceive( 'get_quantity' )->andReturn( 1 );
+		$item->shouldReceive( 'get_id' )->andReturn( 19 );
 
 		$shipping_item = Mockery::mock( 'WC_Order_Item_Shipping' );
 		$shipping_item->shouldReceive( 'get_method_id' )->andReturn( 'kunaki_shipping' );
@@ -1176,6 +1424,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
+		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 		$order->shouldReceive( 'get_shipping_methods' )->andReturn( array( $shipping_item ) );
 		$order->shouldReceive( 'get_shipping_country' )->andReturn( 'US' );
 		$order->shouldReceive( 'get_shipping_state' )->andReturn( 'CA' );
@@ -1323,11 +1572,13 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
 		$item->shouldReceive( 'get_variation_id' )->andReturn( 0 );
 		$item->shouldReceive( 'get_quantity' )->andReturn( 1 );
+		$item->shouldReceive( 'get_id' )->andReturn( 20 );
 
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
+		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
 		Functions\expect( 'wc_get_order' )->with( 100 )->andReturn( $order );
 		Functions\expect( 'get_post_meta' )->with( 42, '_kunaki_product_id', true )->andReturn( 'PXZZ111111' );
@@ -1963,6 +2214,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_order_status' )->andReturn( '' );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_needs_shipping' )->andReturn( '' );
+		$order->shouldReceive( 'get_items' )->andReturn( array() );
 		$order->shouldReceive( 'delete_meta_data' )->times( 3 );
 		$order->shouldReceive( 'save' )->andThrow( new \Exception( 'DB error' ) );
 
@@ -2392,9 +2644,19 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	 * @param bool $kunaki_line Whether it has a Kunaki shipping line from checkout.
 	 * @param bool $stub_meta   Whether to answer the meta reads here (false when the test keeps its own meta).
 	 */
-	private function create_missed_order( $kunaki_line, $stub_meta = true ) {
+	private function create_missed_order( $kunaki_line, $stub_meta = true, $quantity = 1, $refunded = 0 ) {
+		// One line of discs. WooCommerce gives a refunded quantity as a negative number.
+		$item = Mockery::mock( 'WC_Order_Item_Product' );
+		$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
+		$item->shouldReceive( 'get_variation_id' )->andReturn( 0 );
+		$item->shouldReceive( 'get_quantity' )->andReturn( $quantity );
+		$item->shouldReceive( 'get_id' )->andReturn( 7 );
+		Functions\when( 'get_post_meta' )->justReturn( 'PXZZ111111' );
+
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
+		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
+		$order->shouldReceive( 'get_qty_refunded_for_item' )->with( 7 )->andReturn( $refunded );
 		if ( $kunaki_line ) {
 			$this->setup_shipping_methods_on_order( $order );
 		} else {

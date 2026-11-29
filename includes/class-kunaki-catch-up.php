@@ -407,10 +407,6 @@ class Kunaki_Catch_Up {
 			return '';
 		}
 
-		if ( ! $this->has_kunaki_items( $order ) ) {
-			return '';
-		}
-
 		$paid = $order->get_date_paid();
 		if ( ! $paid ) {
 			return '';
@@ -420,6 +416,7 @@ class Kunaki_Catch_Up {
 		// orders, never fewer.
 		$waited_too_long = ( time() - $paid->getTimestamp() ) >= self::AUTO_SEND_MAX_WAIT;
 
+		// '' if the order has no discs to send: none on it, or all refunded.
 		return $fulfillment->record_missed_order( $order, $waited_too_long );
 	}
 
@@ -468,21 +465,6 @@ class Kunaki_Catch_Up {
 				array( 'order_id' => $order_id ),
 				Kunaki_Order_Fulfillment::ACTION_GROUP
 			);
-	}
-
-	/**
-	 * Whether the order contains at least one Kunaki product.
-	 *
-	 * @param WC_Order $order WooCommerce order.
-	 * @return bool
-	 */
-	private function has_kunaki_items( $order ) {
-		foreach ( $order->get_items() as $item ) {
-			if ( ! empty( Kunaki_Product_Meta::get_kunaki_id_for_item( $item->get_product_id(), $item->get_variation_id() ) ) ) {
-				return true;
-			}
-		}
-		return false;
 	}
 
 	/**

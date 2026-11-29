@@ -45,6 +45,12 @@ class RetryQueueTest extends KunakiTestCase {
 	/** @var string[] Options deleted. */
 	public $deleted_options = array();
 
+	/** @var int Quantity on the line of the order built by create_retry_order(). */
+	public $quantity = 1;
+
+	/** @var int How many of them were refunded, as WooCommerce gives it: 0 or negative. */
+	public $refunded = 0;
+
 	protected function set_up() {
 		parent::set_up();
 		$this->fulfillment = new Kunaki_Order_Fulfillment();
@@ -64,6 +70,8 @@ class RetryQueueTest extends KunakiTestCase {
 		$this->requests          = array();
 		$this->notes             = array();
 		$this->saves             = 0;
+		$this->quantity          = 1;
+		$this->refunded          = 0;
 		$this->shipping_response = self::TWO_SHIPPING_OPTIONS;
 	}
 
@@ -286,12 +294,14 @@ class RetryQueueTest extends KunakiTestCase {
 		$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
 		$item->shouldReceive( 'get_variation_id' )->andReturn( 0 );
 		$item->shouldReceive( 'get_quantity' )->andReturn( 1 );
+		$item->shouldReceive( 'get_id' )->andReturn( 11 );
 
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
+		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 		$order->shouldReceive( 'get_shipping_methods' )->andReturn( array() );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_chosen_shipping' )->andReturn( '' );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_needs_shipping' )->andReturn( 'yes' );
@@ -754,6 +764,74 @@ class RetryQueueTest extends KunakiTestCase {
 		);
 	}
 
+	public function test_retry_on_an_order_whose_discs_were_all_refunded_says_so_and_takes_it_off_the_list() {
+		// Held by the catch-up scan. Its disc was refunded before anyone clicked Retry.
+		$this->refunded = -1;
+		$this->create_retry_order( array(
+			'_kunaki_fulfillment_exhausted'  => 'yes',
+			'_kunaki_fulfillment_last_error' => 'This order was paid while the Kunaki plugin was inactive.',
+			'_kunaki_fulfillment_failed_at'  => '2026-01-15T10:00:00+00:00',
+		), true );
+
+		$result = $this->fulfillment->prepare_for_retry( 100 );
+
+		// The admin is told why nothing happened. (This used to be a blank message.)
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'nothing_to_send', $result->get_error_code() );
+		$this->assertStringContainsString( 'has been refunded', $result->get_error_message() );
+
+		// Nothing was asked of Kunaki and nothing was sent.
+		$this->assertSame( array(), $this->requests );
+
+		// It no longer needs anyone, so it leaves the Failures page.
+		$this->assertSame( array(), $this->meta );
+		$this->assertSame( 1, $this->saves );
+		$this->assertStringContainsString( 'Every Kunaki disc on this order has been refunded', implode( "\n", $this->notes ) );
+	}
+
+	public function test_retry_on_a_flagged_order_whose_discs_were_all_refunded_looks_nothing_up() {
+		$this->refunded = -1;
+		$this->create_retry_order( self::HELD_WITHOUT_SHIPPING );
+
+		$result = $this->fulfillment->prepare_for_retry( 100 );
+
+		$this->assertSame( 'nothing_to_send', $result->get_error_code() );
+		$this->assertSame( array(), $this->requests );
+		$this->assertArrayNotHasKey( '_kunaki_chosen_shipping', $this->meta );
+	}
+
+	public function test_retry_on_a_declined_order_whose_discs_were_all_refunded_changes_nothing() {
+		$this->refunded = -1;
+		$this->create_retry_order( array(
+			'_kunaki_order_status' => 'DECLINED',
+			'_kunaki_order_id'     => 'KUNOLD',
+			'_kunaki_submitted'    => 'yes',
+		), true );
+		$before = $this->meta;
+
+		$result = $this->fulfillment->prepare_for_retry( 100 );
+
+		$this->assertSame( 'nothing_to_send', $result->get_error_code() );
+		// What Kunaki said about the old order is not this click's to clear.
+		$this->assertSame( $before, $this->meta );
+		$this->assertSame( 0, $this->saves );
+		$this->assertSame( array(), $this->requests );
+	}
+
+	public function test_retry_sends_what_is_left_after_a_partial_refund() {
+		// Three copies ordered, one refunded while the order waited.
+		$this->quantity = 3;
+		$this->refunded = -1;
+		$this->create_retry_order( self::HELD_WITHOUT_SHIPPING );
+
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+
+		// Rates are asked for, and the order is placed, for the two that are left.
+		$this->assertCount( 2, $this->requests );
+		$this->assertStringContainsString( '<ProductId>PXZZ111111</ProductId><Quantity>2</Quantity>', $this->requests[0] );
+		$this->assertStringContainsString( '<ProductId>PXZZ111111</ProductId><Quantity>2</Quantity>', $this->requests[1] );
+	}
+
 	public function test_retry_lookup_sends_no_state_outside_the_us_and_canada() {
 		// Kunaki only accepts a state or province for US and CA addresses.
 		$this->create_retry_order( self::HELD_WITHOUT_SHIPPING, false, 'GB' );
@@ -807,12 +885,18 @@ class RetryQueueTest extends KunakiTestCase {
 		$item = Mockery::mock( 'WC_Order_Item_Product' );
 		$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
 		$item->shouldReceive( 'get_variation_id' )->andReturn( 0 );
-		$item->shouldReceive( 'get_quantity' )->andReturn( 1 );
+		$item->shouldReceive( 'get_quantity' )->andReturnUsing( function () use ( $test ) {
+			return $test->quantity;
+		} );
+		$item->shouldReceive( 'get_id' )->andReturn( 12 );
 
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_status' )->andReturn( 'processing' );
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
+		$order->shouldReceive( 'get_qty_refunded_for_item' )->with( 12 )->andReturnUsing( function () use ( $test ) {
+			return $test->refunded;
+		} );
 		$order->shouldReceive( 'get_meta' )->andReturnUsing( function ( $key ) use ( $test ) {
 			return isset( $test->meta[ $key ] ) ? $test->meta[ $key ] : '';
 		} );
@@ -905,12 +989,14 @@ class RetryQueueTest extends KunakiTestCase {
 			$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
 			$item->shouldReceive( 'get_variation_id' )->andReturn( 0 );
 			$item->shouldReceive( 'get_quantity' )->andReturn( 1 );
+			$item->shouldReceive( 'get_id' )->andReturn( 13 );
 			$items = array( $item );
 		}
 
 		$order = $this->create_order_mock();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
 		$order->shouldReceive( 'get_items' )->andReturn( $items );
+		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
 		$this->mock_wpdb_lock( true );
 
