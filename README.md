@@ -54,13 +54,17 @@ This plugin addresses these concerns through atomic locking, idempotent submissi
 
 ### Updating
 
-The plugin doesn't update itself. To install a new version:
+From version 1.5.0, a new release shows up in WordPress like any other plugin update: on **Dashboard > Updates** and on the **Plugins** page, where the plugin's row also has a **Check for updates** link. The plugin asks GitHub for the latest release about twice a day. Only a release that carries the built ZIP is offered, never GitHub's "Source code" archives.
+
+Version 1.4.0 and older can't do this, so the update to 1.5.0 is installed by hand, once:
 
 1. Download the new `kunaki-woocommerce-x.x.x.zip` from the [latest GitHub release](https://github.com/nickmendoza/kunaki-woocommerce/releases/latest).
 2. In WordPress, go to **Plugins > Add New > Upload Plugin** and upload it.
 3. When WordPress says the plugin is already installed, choose **Replace current with uploaded**.
 
-Settings, order data, and product links are kept. Don't delete the plugin to update it: deleting runs the uninstall cleanup, which removes your settings, and also order and product data if **Remove Data on Uninstall** is on.
+Settings, order data, and product links are kept either way. Don't delete the plugin to update it: deleting runs the uninstall cleanup, which removes your settings, and also order and product data if **Remove Data on Uninstall** is on.
+
+Update notices come with the release ZIP. A copy installed from a git clone, or from one of the "Source code" archives, works as usual but is never told about a new version, because it lacks the library that checks.
 
 ### Screenshots
 
@@ -103,7 +107,7 @@ If your store only sells discs, you can also limit **WooCommerce > Settings > Ge
 
 ## Architecture Overview
 
-The plugin is organized into fourteen single-responsibility components, coordinated by a singleton orchestrator. No component performs direct SQL outside controlled locking primitives.
+The plugin is organized into sixteen single-responsibility components, coordinated by a singleton orchestrator. No component performs direct SQL outside controlled locking primitives.
 
 ```
 kunaki-woocommerce.php                   Bootstrap, constants, encryption filters, cron setup
@@ -115,6 +119,8 @@ includes/
   class-kunaki-order-status-sync.php     Cron-based status polling with per-order locks
   class-kunaki-retry-queue.php           Failed order admin page with manual retry
   class-kunaki-catch-up.php              Finds orders paid while the plugin was inactive
+  class-kunaki-alerts.php                Email and Slack alerts for outages and orders that need a person
+  class-kunaki-updater.php               Update notices in wp-admin from GitHub releases
   class-kunaki-product-meta.php          Product editor field, validation, admin column
   class-kunaki-settings.php              WooCommerce settings tab
   class-kunaki-circuit-breaker.php       API circuit breaker with state machine
@@ -269,7 +275,7 @@ The test suite runs entirely outside WordPress. No WordPress installation, no da
 
 This isolation strategy means tests execute in seconds, run in CI without infrastructure, and validate plugin logic without conflating it with WordPress behavior.
 
-596 unit tests cover:
+619 unit tests cover:
 
 | Area | What's Validated |
 |------|-----------------|
@@ -290,7 +296,8 @@ This isolation strategy means tests execute in seconds, run in CI without infras
 | Shipping Packages | Mixed cart splitting, per-package rate filtering, destination preservation, package naming, contents_cost recalculation, multi-package splitting, unsupported-country and outage messages on classic and block checkout |
 | Order Queries | Every order query works under legacy storage as well as HPOS (no `meta_query`, which WooCommerce ignores without HPOS) |
 | Bootstrap | Shipping method registration, hook registration, singleton orchestrator, admin asset loading per screen |
-| Uninstall | Order history, product links and the record of when the plugin was inactive kept by default, locks and cached rates always removed, all data removed when the store opts in |
+| Uninstall | Order history, product links and the record of when the plugin was inactive kept by default, locks, cached rates and what the update checker stored always removed, all data removed when the store opts in |
+| Updater | Pointing the update library at this repository, offering only a release that carries the built ZIP (never a source archive, a tag or a branch), a ZIP name that matches what the release workflow builds, doing nothing when the library is missing, switching the checker off if it can't be fully set up, that the installed library is the pinned version and has what the plugin calls, and that the main file starts it whether or not WooCommerce is active |
 | Encryption | AES-256-GCM round-trip, invalid/corrupt input handling, salt rotation detection, and that listeners are told once and can't break reading the password |
 
 ```bash
