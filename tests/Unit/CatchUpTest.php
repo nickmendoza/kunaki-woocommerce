@@ -72,9 +72,10 @@ class CatchUpTest extends KunakiTestCase {
 		Kunaki_Catch_Up::mark_deactivated();
 
 		$state = $this->options[ Kunaki_Catch_Up::OPTION ];
-		$this->assertSame( array( 'from' ), array_keys( $state ) );
+		$this->assertSame( array( 'from', 'off' ), array_keys( $state ) );
 		$this->assertGreaterThanOrEqual( $before, $state['from'] );
 		$this->assertLessThanOrEqual( time(), $state['from'] );
+		$this->assertSame( $state['from'], $state['off'] );
 	}
 
 	public function test_deactivation_keeps_the_start_of_an_unfinished_window() {
@@ -87,10 +88,76 @@ class CatchUpTest extends KunakiTestCase {
 			'held'   => 2,
 		);
 
+		$before = time();
+
 		Kunaki_Catch_Up::mark_deactivated();
 
 		// The next activation scans the whole gap again from the original start.
-		$this->assertSame( array( 'from' => 1000 ), $this->options[ Kunaki_Catch_Up::OPTION ] );
+		$state = $this->options[ Kunaki_Catch_Up::OPTION ];
+		$this->assertSame( array( 'from', 'off' ), array_keys( $state ) );
+		$this->assertSame( 1000, $state['from'] );
+		// But the plugin only went inactive now. That is what says how long it
+		// is off this time.
+		$this->assertGreaterThanOrEqual( $before, $state['off'] );
+	}
+
+	// --- How long the plugin was inactive ---
+
+	public function test_activation_records_how_long_the_plugin_was_inactive() {
+		// A scan from an earlier gap never finished, so 'from' is older than
+		// this deactivation.
+		$this->options[ Kunaki_Catch_Up::OPTION ] = array( 'from' => 1000, 'off' => 5000 );
+		$before = time();
+
+		Kunaki_Catch_Up::mark_activated();
+
+		$gap = $this->options[ Kunaki_Catch_Up::LAST_GAP_OPTION ];
+		$this->assertSame( array( 'off', 'on' ), array_keys( $gap ) );
+		$this->assertSame( 5000, $gap['off'] );
+		$this->assertGreaterThanOrEqual( $before, $gap['on'] );
+		$this->assertSame( $this->options[ Kunaki_Catch_Up::OPTION ]['to'], $gap['on'] );
+	}
+
+	public function test_activation_falls_back_to_the_start_of_the_window() {
+		// A record with no 'off': written before it existed, or kept through an uninstall.
+		$this->options[ Kunaki_Catch_Up::OPTION ] = array( 'from' => 1000 );
+
+		Kunaki_Catch_Up::mark_activated();
+
+		$this->assertSame( 1000, $this->options[ Kunaki_Catch_Up::LAST_GAP_OPTION ]['off'] );
+	}
+
+	public function test_activation_with_a_scan_already_pending_keeps_the_last_gap() {
+		// The activation hook ran again. The plugin was not inactive in between.
+		$this->options[ Kunaki_Catch_Up::OPTION ]          = array( 'from' => 1000, 'to' => 1500, 'cursor' => 77, 'sent' => 0, 'held' => 0 );
+		$this->options[ Kunaki_Catch_Up::LAST_GAP_OPTION ] = array( 'off' => 1400, 'on' => 1500 );
+
+		Kunaki_Catch_Up::mark_activated();
+
+		$this->assertSame( array( 'off' => 1400, 'on' => 1500 ), $this->options[ Kunaki_Catch_Up::LAST_GAP_OPTION ] );
+	}
+
+	/**
+	 * @dataProvider last_gaps
+	 */
+	public function test_a_long_gap_is_one_of_a_day_or_more( $gap, $expected ) {
+		if ( null !== $gap ) {
+			$this->options[ Kunaki_Catch_Up::LAST_GAP_OPTION ] = $gap;
+		}
+
+		$this->assertSame( $expected, Kunaki_Catch_Up::long_gap_ended_at() );
+	}
+
+	public function last_gaps() {
+		return array(
+			'never recorded'       => array( null, 0 ),
+			'not an array'         => array( 'yes', 0 ),
+			'no reactivation time' => array( array( 'off' => 1000 ), 0 ),
+			'an hour'              => array( array( 'off' => 1000, 'on' => 1000 + HOUR_IN_SECONDS ), 0 ),
+			'a second short'       => array( array( 'off' => 1000, 'on' => 1000 + DAY_IN_SECONDS - 1 ), 0 ),
+			'exactly a day'        => array( array( 'off' => 1000, 'on' => 1000 + DAY_IN_SECONDS ), 1000 + DAY_IN_SECONDS ),
+			'three days'           => array( array( 'off' => 1000, 'on' => 1000 + 3 * DAY_IN_SECONDS ), 1000 + 3 * DAY_IN_SECONDS ),
+		);
 	}
 
 	/**
@@ -854,7 +921,7 @@ class CatchUpTest extends KunakiTestCase {
 		( new Kunaki_Catch_Up() )->render_notice();
 		$html = ob_get_clean();
 
-		$this->assertStringContainsString( '3 disc orders were paid and were not sent to Kunaki automatically', $html );
+		$this->assertStringContainsString( '3 disc orders were not sent to Kunaki automatically because the plugin had been inactive', $html );
 		$this->assertStringContainsString( 'href="https://example.test/wp-admin/admin.php?page=kunaki-failed-orders"', $html );
 		$this->assertStringContainsString( 'notice-warning', $html );
 	}
@@ -867,7 +934,7 @@ class CatchUpTest extends KunakiTestCase {
 		( new Kunaki_Catch_Up() )->render_notice();
 		$html = ob_get_clean();
 
-		$this->assertStringContainsString( '1 disc order was paid and was not sent to Kunaki automatically', $html );
+		$this->assertStringContainsString( '1 disc order was not sent to Kunaki automatically because the plugin had been inactive', $html );
 	}
 
 	public function test_no_notice_when_nothing_was_held() {

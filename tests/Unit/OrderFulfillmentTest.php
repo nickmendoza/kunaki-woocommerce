@@ -361,7 +361,8 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'get_meta' )->with( Kunaki_Order_Fulfillment::META_KUNAKI_SUBMITTED )->andReturn( '' );
 		$order->shouldReceive( 'get_meta' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_ATTEMPTS )->andReturn( '' );
 		$order->shouldReceive( 'update_meta_data' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_FAILED, Mockery::type( 'string' ) )->once();
-		$order->shouldReceive( 'update_meta_data' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_ERROR, Mockery::pattern( '/deactivated/' ) )->once();
+		// The message says what happens next, which depends on how long the plugin stays off.
+		$order->shouldReceive( 'update_meta_data' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_ERROR, Mockery::pattern( '/deactivated.*within a day.*click Retry/' ) )->once();
 		// Not Kunaki's fault, so it must not use up a retry attempt.
 		$order->shouldNotReceive( 'update_meta_data' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_ATTEMPTS, Mockery::any() );
 		$order->shouldReceive( 'save_meta_data' )->once();
@@ -897,6 +898,207 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->mock_wpdb_recovery();
 
 		$this->fulfillment->retry_failed_orders();
+	}
+
+	// --- Orders that were already waiting when the plugin went inactive ---
+
+	/**
+	 * @dataProvider waits_through_a_long_gap
+	 */
+	public function test_retry_cron_holds_an_order_that_waited_while_the_plugin_was_inactive_a_day_or_more( $gap_length, $failed_before_reactivation ) {
+		// The plugin came back an hour ago.
+		$on      = time() - HOUR_IN_SECONDS;
+		$options = $this->stub_options( array(
+			'kunaki_wc_catch_up_last_gap' => array( 'off' => $on - $gap_length, 'on' => $on ),
+		) );
+		// Handed over at deactivation, or part-way through its retries.
+		$meta  = new \ArrayObject( array(
+			'_kunaki_fulfillment_error'     => 'Connection timed out',
+			'_kunaki_fulfillment_failed_at' => gmdate( 'c', $on - $failed_before_reactivation ),
+			'_kunaki_fulfillment_attempts'  => '1',
+		) );
+		$notes = new \ArrayObject();
+		$order = $this->create_waiting_order( $meta, $notes );
+
+		// Nothing is sent. The order isn't even read for its items.
+		$order->shouldNotReceive( 'get_items' );
+		Functions\expect( 'wp_remote_post' )->never();
+		// It is reported with the other held orders, not on its own.
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		Functions\expect( 'wc_get_orders' )->once()->andReturn( array( $order ) );
+		$this->mock_wpdb_recovery();
+
+		$this->fulfillment->retry_failed_orders();
+
+		$this->assertSame( 'yes', $meta['_kunaki_fulfillment_exhausted'] );
+		$this->assertStringContainsString( 'inactive for a day or more', $meta['_kunaki_fulfillment_last_error'] );
+		// Out of the retry cron's query, so only a click sends it now.
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_error', $meta );
+		// Holding it is not an attempt.
+		$this->assertSame( '1', $meta['_kunaki_fulfillment_attempts'] );
+		$this->assertStringContainsString( 'inactive for a day or more', implode( "\n", (array) $notes ) );
+		// In the wp-admin notice, and in the one alert this tick raises.
+		$this->assertSame( 1, $options['kunaki_wc_catch_up_notice'] );
+		$this->assertSame( 1, $options['kunaki_wc_catch_up_unreported'] );
+	}
+
+	public function waits_through_a_long_gap() {
+		return array(
+			'three days off, failed before the deactivation' => array( 3 * DAY_IN_SECONDS, 4 * DAY_IN_SECONDS ),
+			'exactly a day off, handed over at deactivation' => array( DAY_IN_SECONDS, DAY_IN_SECONDS ),
+			'last failed in the second the plugin came back' => array( 3 * DAY_IN_SECONDS, 0 ),
+		);
+	}
+
+	/**
+	 * @dataProvider waits_that_are_not_held
+	 */
+	public function test_retry_cron_still_sends_an_order_the_long_gap_rule_does_not_cover( $gap, $failed_at ) {
+		$options = $this->stub_options( null === $gap ? array() : array( 'kunaki_wc_catch_up_last_gap' => $gap ) );
+		$meta    = new \ArrayObject( array(
+			'_kunaki_fulfillment_error'    => 'Connection timed out',
+			'_kunaki_fulfillment_attempts' => '1',
+		) );
+		if ( null !== $failed_at ) {
+			$meta['_kunaki_fulfillment_failed_at'] = gmdate( 'c', $failed_at );
+		}
+		$notes = new \ArrayObject();
+		$order = $this->create_waiting_order( $meta, $notes );
+
+		// It goes on to be submitted: the retry reads its items.
+		$order->shouldReceive( 'get_items' )->once()->andReturn( array() );
+
+		Functions\expect( 'wc_get_orders' )->once()->andReturn( array( $order ) );
+		Functions\expect( 'wc_get_order' )->with( 100 )->andReturn( $order );
+		$this->mock_wpdb_lock( true );
+
+		$this->fulfillment->retry_failed_orders();
+
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $meta );
+		$this->assertSame( 'Connection timed out', $meta['_kunaki_fulfillment_error'] );
+		$this->assertArrayNotHasKey( 'kunaki_wc_catch_up_notice', $options );
+		$this->assertArrayNotHasKey( 'kunaki_wc_catch_up_unreported', $options );
+	}
+
+	public function waits_that_are_not_held() {
+		$on = time() - 2 * HOUR_IN_SECONDS;
+		return array(
+			// Under a day: retried as before, however long the order itself has waited.
+			'off for 23 hours'                        => array( array( 'off' => $on - 23 * HOUR_IN_SECONDS, 'on' => $on ), $on - 3 * DAY_IN_SECONDS ),
+			// The plugin was active, and retrying, the whole time since.
+			'failed after the plugin came back'       => array( array( 'off' => $on - 3 * DAY_IN_SECONDS, 'on' => $on ), $on + HOUR_IN_SECONDS ),
+			'no record of when it last failed'        => array( array( 'off' => $on - 3 * DAY_IN_SECONDS, 'on' => $on ), null ),
+			'no inactive period was ever recorded'    => array( null, $on - 3 * DAY_IN_SECONDS ),
+		);
+	}
+
+	public function test_retry_cron_holds_a_waiting_order_even_while_kunaki_is_unreachable() {
+		// The circuit breaker is open, which ends the retry loop before anything
+		// is sent. The order must be held all the same: it would be sent as
+		// soon as Kunaki came back.
+		$on      = time() - HOUR_IN_SECONDS;
+		$options = $this->stub_options( array(
+			'kunaki_wc_catch_up_last_gap' => array( 'off' => $on - 3 * DAY_IN_SECONDS, 'on' => $on ),
+			'kunaki_wc_circuit_breaker'   => wp_json_encode( array(
+				'state'           => 'open',
+				'failure_count'   => 5,
+				'last_failure_at' => time() - 60,
+				'opened_at'       => time() - 60,
+			) ),
+		) );
+		$meta  = new \ArrayObject( array(
+			'_kunaki_fulfillment_error'     => 'Connection timed out',
+			'_kunaki_fulfillment_failed_at' => gmdate( 'c', $on - 3 * DAY_IN_SECONDS ),
+			'_kunaki_fulfillment_attempts'  => '1',
+		) );
+		$notes = new \ArrayObject();
+		$order = $this->create_waiting_order( $meta, $notes );
+
+		Functions\expect( 'wc_get_orders' )->once()->andReturn( array( $order ) );
+		$this->mock_wpdb_recovery();
+
+		$this->fulfillment->retry_failed_orders();
+
+		$this->assertSame( 'yes', $meta['_kunaki_fulfillment_exhausted'] );
+		$this->assertSame( 1, $options['kunaki_wc_catch_up_notice'] );
+	}
+
+	public function test_retry_cron_reports_a_waiting_order_that_ran_out_of_retries_as_that() {
+		// Out of attempts before the plugin went inactive. That is the truer
+		// reason it needs a person, and it has its own alert.
+		$on      = time() - HOUR_IN_SECONDS;
+		$options = $this->stub_options( array(
+			'kunaki_wc_catch_up_last_gap' => array( 'off' => $on - 3 * DAY_IN_SECONDS, 'on' => $on ),
+		) );
+		$meta  = new \ArrayObject( array(
+			'_kunaki_fulfillment_error'     => 'Connection timed out',
+			'_kunaki_fulfillment_failed_at' => gmdate( 'c', $on - 3 * DAY_IN_SECONDS ),
+			'_kunaki_fulfillment_attempts'  => '3',
+		) );
+		$notes = new \ArrayObject();
+		$order = $this->create_waiting_order( $meta, $notes );
+
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )
+			->once()->with( 100, 'retries_exhausted', 'Connection timed out' );
+
+		Functions\expect( 'wc_get_orders' )->once()->andReturn( array( $order ) );
+		$this->mock_wpdb_recovery();
+
+		$this->fulfillment->retry_failed_orders();
+
+		$this->assertSame( 'Connection timed out', $meta['_kunaki_fulfillment_last_error'] );
+		$this->assertStringContainsString( 'retries exhausted', implode( "\n", (array) $notes ) );
+		$this->assertArrayNotHasKey( 'kunaki_wc_catch_up_notice', $options );
+	}
+
+	/**
+	 * Options kept in memory. Anything not set returns the default asked for.
+	 *
+	 * @param array $initial Option values.
+	 * @return \ArrayObject What the options hold, including what the code under test writes.
+	 */
+	private function stub_options( array $initial ) {
+		$options = new \ArrayObject( $initial );
+		Functions\when( 'get_option' )->alias( function ( $key, $default = false ) use ( $options ) {
+			return isset( $options[ $key ] ) ? $options[ $key ] : $default;
+		} );
+		Functions\when( 'update_option' )->alias( function ( $key, $value ) use ( $options ) {
+			$options[ $key ] = $value;
+			return true;
+		} );
+		Functions\when( 'delete_option' )->alias( function ( $key ) use ( $options ) {
+			unset( $options[ $key ] );
+			return true;
+		} );
+		return $options;
+	}
+
+	/**
+	 * Order 100, with a retryable failure, as the retry cron's query returns it.
+	 *
+	 * @param \ArrayObject $meta  The order's meta, including what the code under test writes.
+	 * @param \ArrayObject $notes Order notes added.
+	 */
+	private function create_waiting_order( \ArrayObject $meta, \ArrayObject $notes ) {
+		$order = Mockery::mock( 'WC_Order' );
+		$order->shouldReceive( 'get_id' )->andReturn( 100 );
+		$order->shouldReceive( 'get_meta' )->andReturnUsing( function ( $key ) use ( $meta ) {
+			return isset( $meta[ $key ] ) ? $meta[ $key ] : '';
+		} );
+		$order->shouldReceive( 'update_meta_data' )->andReturnUsing( function ( $key, $value ) use ( $meta ) {
+			$meta[ $key ] = $value;
+		} );
+		$order->shouldReceive( 'delete_meta_data' )->andReturnUsing( function ( $key ) use ( $meta ) {
+			unset( $meta[ $key ] );
+		} );
+		$order->shouldReceive( 'save' )->andReturn( 100 );
+		$order->shouldReceive( 'save_meta_data' )->andReturn( null );
+		$order->shouldReceive( 'add_order_note' )->andReturnUsing( function ( $note ) use ( $notes ) {
+			$notes[] = $note;
+			return 1;
+		} );
+		return $order;
 	}
 
 	public function test_successful_submission_clears_failure_meta() {

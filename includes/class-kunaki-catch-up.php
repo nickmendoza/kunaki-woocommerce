@@ -26,6 +26,13 @@ class Kunaki_Catch_Up {
 	 */
 	const UNREPORTED_OPTION = 'kunaki_wc_catch_up_unreported';
 
+	/**
+	 * When the plugin last went inactive and came back ('off' and 'on'). The
+	 * window option above is deleted when its scan finishes; this stays, for
+	 * orders that were already waiting for a retry when the plugin went inactive.
+	 */
+	const LAST_GAP_OPTION = 'kunaki_wc_catch_up_last_gap';
+
 	/** Uninstall removes every option starting with _kunaki_lock_. */
 	const LOCK = '_kunaki_lock_catch_up';
 
@@ -82,7 +89,9 @@ class Kunaki_Catch_Up {
 		// orders already handed over are skipped by their record.
 		$from = is_array( $state ) && ! empty( $state['from'] ) ? (int) $state['from'] : time();
 
-		update_option( self::OPTION, array( 'from' => $from ), false );
+		// 'off' is this deactivation, whatever 'from' was kept from: it measures
+		// how long the plugin is inactive this time.
+		update_option( self::OPTION, array( 'from' => $from, 'off' => time() ), false );
 
 		// Deactivation cancels every queued alert, whether or not it had been
 		// sent. Held orders nobody has looked at are reported again on the
@@ -96,7 +105,7 @@ class Kunaki_Catch_Up {
 	/**
 	 * Activation hook: close the window and leave a scan pending.
 	 *
-	 * Only touches one option, for the same reason as mark_deactivated().
+	 * Only touches options, for the same reason as mark_deactivated().
 	 */
 	public static function mark_activated() {
 		$state = get_option( self::OPTION );
@@ -107,17 +116,47 @@ class Kunaki_Catch_Up {
 			return;
 		}
 
+		$now = time();
+
+		// Only when coming back from a deactivation. If this hook runs again
+		// with a scan already pending, the plugin was not inactive in between.
+		if ( empty( $state['to'] ) ) {
+			$off = ! empty( $state['off'] ) ? (int) $state['off'] : (int) $state['from'];
+			update_option( self::LAST_GAP_OPTION, array( 'off' => $off, 'on' => $now ), false );
+		}
+
 		update_option(
 			self::OPTION,
 			array(
 				'from'   => (int) $state['from'],
-				'to'     => time(),
+				'to'     => $now,
 				'cursor' => 0,
 				'sent'   => 0,
 				'held'   => 0,
 			),
 			false
 		);
+	}
+
+	/**
+	 * When the plugin last came back from being inactive for a day or more.
+	 *
+	 * An order that was already waiting for an automatic retry at that moment
+	 * waited the whole time with nothing retrying it. Like a missed order that
+	 * old, it may have been fulfilled by hand, so the retry cron holds it for a
+	 * person instead of sending it.
+	 *
+	 * @return int Unix time of that reactivation, or 0 if the last inactive
+	 *             period was shorter or was never recorded.
+	 */
+	public static function long_gap_ended_at() {
+		$gap = get_option( self::LAST_GAP_OPTION );
+		if ( ! is_array( $gap ) || empty( $gap['off'] ) || empty( $gap['on'] ) ) {
+			return 0;
+		}
+
+		$on = (int) $gap['on'];
+		return $on - (int) $gap['off'] >= self::AUTO_SEND_MAX_WAIT ? $on : 0;
 	}
 
 	/**
@@ -494,8 +533,8 @@ class Kunaki_Catch_Up {
 		echo wp_kses_post( sprintf(
 			/* translators: 1: number of orders, 2: URL of the Kunaki Failures page */
 			_n(
-				'<strong>Kunaki WooCommerce:</strong> While the plugin was inactive, %1$d disc order was paid and was not sent to Kunaki automatically. <a href="%2$s">Review it</a>',
-				'<strong>Kunaki WooCommerce:</strong> While the plugin was inactive, %1$d disc orders were paid and were not sent to Kunaki automatically. <a href="%2$s">Review them</a>',
+				'<strong>Kunaki WooCommerce:</strong> %1$d disc order was not sent to Kunaki automatically because the plugin had been inactive. <a href="%2$s">Review it</a>',
+				'<strong>Kunaki WooCommerce:</strong> %1$d disc orders were not sent to Kunaki automatically because the plugin had been inactive. <a href="%2$s">Review them</a>',
 				$count,
 				'kunaki-woocommerce'
 			),

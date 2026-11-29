@@ -23,6 +23,8 @@ delete_option( 'kunaki_wc_alert_slack_webhook' );
 delete_option( 'kunaki_wc_alert_outage_open' );
 delete_option( 'kunaki_wc_catch_up_notice' );
 delete_option( 'kunaki_wc_catch_up_unreported' );
+// Written again from the record below when the plugin is next activated.
+delete_option( 'kunaki_wc_catch_up_last_gap' );
 
 wp_clear_scheduled_hook( 'kunaki_wc_sync_order_status' );
 wp_clear_scheduled_hook( 'kunaki_wc_retry_failed_orders' );

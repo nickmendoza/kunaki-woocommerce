@@ -104,7 +104,7 @@ class Kunaki_Order_Fulfillment {
 				if ( $order && 'processing' === $order->get_status() && 'yes' !== $order->get_meta( self::META_KUNAKI_SUBMITTED ) ) {
 					$this->record_failure(
 						$order,
-						__( 'The Kunaki plugin was deactivated before this order was sent. It will be retried when the plugin is active again.', 'kunaki-woocommerce' ),
+						__( 'The Kunaki plugin was deactivated before this order was sent. It is retried if the plugin is active again within a day. After a longer break it waits for you to click Retry.', 'kunaki-woocommerce' ),
 						'kunaki_plugin_deactivated'
 					);
 				}
@@ -771,6 +771,9 @@ class Kunaki_Order_Fulfillment {
 		$retried = 0;
 		$cb      = new Kunaki_Circuit_Breaker();
 
+		// Not 0 if the plugin last came back from a day or more inactive.
+		$long_gap_ended_at = Kunaki_Catch_Up::long_gap_ended_at();
+
 		foreach ( $orders as $order ) {
 			$attempts = (int) $order->get_meta( self::META_FULFILLMENT_ATTEMPTS );
 			if ( $attempts >= $max_retries ) {
@@ -804,6 +807,28 @@ class Kunaki_Order_Fulfillment {
 					self::notify_needs_attention( $order->get_id(), 'retries_exhausted', $last_error );
 				}
 				continue;
+			}
+
+			// This order was already waiting when the plugin went inactive, and
+			// the plugin stayed inactive for a day or more with nothing retrying
+			// it. It may have been fulfilled by hand in that time, like a missed
+			// order that old, so it waits for a click. Checked here, where the
+			// order would otherwise be sent, so nothing can send it first.
+			if ( $long_gap_ended_at > 0 ) {
+				$last_failed_at = strtotime( (string) $order->get_meta( self::META_FULFILLMENT_FAILED ) );
+				if ( $last_failed_at && $last_failed_at <= $long_gap_ended_at ) {
+					$this->record_failure(
+						$order,
+						__( 'This order was waiting to be sent when the Kunaki plugin was deactivated, and the plugin stayed inactive for a day or more, so it was not sent automatically. If it has not been fulfilled another way, retry it to send it to Kunaki.', 'kunaki-woocommerce' ),
+						'',
+						true,
+						false
+					);
+					// In the wp-admin notice, and in the one alert for this tick.
+					Kunaki_Catch_Up::count_held_order();
+					Kunaki_Logger::info( 'Held an order that waited while the plugin was inactive.', array( 'order_id' => $order->get_id() ) );
+					continue;
+				}
 			}
 
 			if ( ! $cb->allows_request() ) {

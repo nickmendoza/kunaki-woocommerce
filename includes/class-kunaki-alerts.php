@@ -355,8 +355,8 @@ class Kunaki_Alerts {
 					'body'     => sprintf(
 						/* translators: 1: number of orders, 2: URL of the Kunaki Failures page */
 						_n(
-							"While the Kunaki plugin was inactive, %1\$d disc order was paid and was not sent to Kunaki automatically.\n\nNothing is wrong with it. It is listed with the reason it is waiting. If it has not been fulfilled another way, click Retry to send it: %2\$s",
-							"While the Kunaki plugin was inactive, %1\$d disc orders were paid and were not sent to Kunaki automatically.\n\nNothing is wrong with them. Each is listed with the reason it is waiting. If an order has not been fulfilled another way, click Retry to send it: %2\$s",
+							"%1\$d disc order was not sent to Kunaki automatically because the Kunaki plugin had been inactive.\n\nNothing is wrong with it. It is listed with the reason it is waiting. If it has not been fulfilled another way, click Retry to send it: %2\$s",
+							"%1\$d disc orders were not sent to Kunaki automatically because the Kunaki plugin had been inactive.\n\nNothing is wrong with them. Each is listed with the reason it is waiting. If an order has not been fulfilled another way, click Retry to send it: %2\$s",
 							$count,
 							'kunaki-woocommerce'
 						),

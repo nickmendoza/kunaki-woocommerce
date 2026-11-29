@@ -192,13 +192,15 @@ While the plugin is inactive nothing listens for an order reaching Processing, s
 | Has a Kunaki shipping choice and was paid 24 hours ago or more | Held under "Action needed" until you click Retry, in case you already fulfilled it by hand |
 | Has no Kunaki shipping choice (placed while the plugin was inactive) | Always held. Retry sends it with the cheapest Kunaki option for its address (see [Automatic Retry](#automatic-retry)) |
 
+An order that was already waiting for an automatic retry when the plugin was deactivated is treated the same way. That covers an order whose submission was still queued and was handed over at deactivation, and one part-way through its retries. If the plugin was inactive for less than 24 hours, the retry cron sends it as before. If it was inactive for 24 hours or more, the retry cron holds it under "Action needed" instead, in case you fulfilled it by hand in the meantime. This goes by how long the plugin was inactive, not by how long the order has waited: an order waiting on a Kunaki outage or an unreadable password is still sent when that clears, and a short deactivation in the middle doesn't change that.
+
 When orders are held, a notice in wp-admin says how many and links to the Failures page. With alerts on, you also get one alert for the orders a cron run holds, however many there are. It gives the same count and the same link. The alert is owed until it has been raised: if the cron run dies before it gets that far, the next run raises it, and if the plugin is deactivated before it goes out, it is raised again after reactivation for any held orders nobody has looked at.
 
 The scan never calls Kunaki. It writes the same failure record as any other unsent order, so submission still goes through `handle_order_processing` with its lock and duplicate checks, and running the scan twice changes nothing.
 
 Limits:
 
-- With no record of a deactivation, nothing is scanned. That covers a first install, the first update from 1.4.0 done by deactivating first, and a plugin that went inactive without WordPress running its deactivation hook (its files removed by hand).
+- With no record of a deactivation, nothing is scanned, and waiting orders are retried however long the plugin was inactive. That covers a first install, the first update from 1.4.0 done by deactivating first, and a plugin that went inactive without WordPress running its deactivation hook (its files removed by hand).
 - An order that returned to Processing during the gap but was first paid before it is not found, because the scan goes by paid date.
 - A customer who paid another shipping method for faster delivery gets Kunaki's cheapest option when you click Retry. To send it another way, place that order with Kunaki yourself. Kunaki bills its own shipping price whatever the customer paid.
 - Moving a held order out of Processing and back sends it if it has a Kunaki shipping choice, as it would any other unsent order.
@@ -269,7 +271,7 @@ This isolation strategy means tests execute in seconds, run in CI without infras
 | Area | What's Validated |
 |------|-----------------|
 | API Client | XML request construction, response parsing, HTTP error handling, HTML-wrapped response extraction, credential injection |
-| Order Fulfillment | Duplicate submission prevention across all four layers, atomic lock acquisition and release, meta storage, mixed cart detection, fallback marker recovery, failure meta recording and cleanup, auto-retry with backoff, exhaustion handling, orphaned failure recovery (a permanent failure stays permanent), retry logic, the three outcomes for an order paid while the plugin was inactive |
+| Order Fulfillment | Duplicate submission prevention across all four layers, atomic lock acquisition and release, meta storage, mixed cart detection, fallback marker recovery, failure meta recording and cleanup, auto-retry with backoff, exhaustion handling, orphaned failure recovery (a permanent failure stays permanent), retry logic, the three outcomes for an order paid while the plugin was inactive, holding an order that was already waiting when the plugin went inactive for a day or more |
 | Order Status Sync | SHIPPED/DECLINED/PENDING transitions, tracking info extraction, auto-completion logic for pure-Kunaki vs. mixed orders, save-before-notify ordering |
 | Shipping Method | Rate calculation, Kunaki product filtering, transient cache hit/miss, state/province handling for US/CA vs. international, country name resolution |
 | Product Meta | 10-character alphanumeric validation, capability checks, admin column rendering, safe handling of absent POST fields |

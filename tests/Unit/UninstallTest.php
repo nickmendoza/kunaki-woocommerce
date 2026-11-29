@@ -92,6 +92,8 @@ class UninstallTest extends KunakiTestCase {
 		$deleted = $this->uninstall( 'no' );
 		$this->assertContains( 'kunaki_wc_catch_up_notice', $deleted );
 		$this->assertContains( 'kunaki_wc_catch_up_unreported', $deleted );
+		// Worked out again from the kept record when the plugin is next activated.
+		$this->assertContains( 'kunaki_wc_catch_up_last_gap', $deleted );
 	}
 
 	public function test_alert_settings_and_queued_alerts_are_always_removed() {

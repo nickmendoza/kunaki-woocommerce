@@ -84,7 +84,7 @@ The built-in circuit breaker detects sustained failures and pauses all API calls
 
 = What happens to orders paid while the plugin was deactivated? =
 
-When you activate the plugin again, it looks for disc orders paid while it was off, going back at most 30 days. An order with a Kunaki shipping choice that was paid less than 24 hours ago is sent automatically. An older one waits under **WooCommerce > Kunaki Failures** until you click Retry, in case you already fulfilled it another way. An order with no Kunaki shipping choice (placed while the plugin was off) also waits. Clicking Retry sends it with the cheapest Kunaki shipping option for its address and records that choice in an order note. A notice in wp-admin tells you how many orders are waiting. If alerts are on, one alert tells you too.
+When you activate the plugin again, it looks for disc orders paid while it was off, going back at most 30 days. An order with a Kunaki shipping choice that was paid less than 24 hours ago is sent automatically. An older one waits under **WooCommerce > Kunaki Failures** until you click Retry, in case you already fulfilled it another way. An order with no Kunaki shipping choice (placed while the plugin was off) also waits. Clicking Retry sends it with the cheapest Kunaki shipping option for its address and records that choice in an order note. An order that was already waiting for an automatic retry when you deactivated the plugin is sent if the plugin was off for less than 24 hours, and waits for a Retry click if it was off for longer. A notice in wp-admin tells you how many orders are waiting. If alerts are on, one alert tells you too.
 
 = Can I be told when an order fails? =
 

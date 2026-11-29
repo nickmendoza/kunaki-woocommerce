@@ -739,7 +739,7 @@ class AlertsTest extends KunakiTestCase {
 		$this->assertCount( 1, $this->mails );
 		$this->assertSame( '[Test Store] 3 orders are waiting to be sent to Kunaki', $this->mails[0]['subject'] );
 		$body = $this->mails[0]['body'];
-		$this->assertStringContainsString( '3 disc orders were paid and were not sent to Kunaki automatically', $body );
+		$this->assertStringContainsString( '3 disc orders were not sent to Kunaki automatically because the Kunaki plugin had been inactive', $body );
 		$this->assertStringContainsString( 'https://example.test/wp-admin/admin.php?page=kunaki-failed-orders', $body );
 		// Nothing has failed, so it must not read like the alert for an order that has.
 		$this->assertStringContainsString( 'Nothing is wrong with them', $body );
@@ -754,7 +754,7 @@ class AlertsTest extends KunakiTestCase {
 		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_CATCH_UP );
 
 		$this->assertSame( '[Test Store] 1 order is waiting to be sent to Kunaki', $this->mails[0]['subject'] );
-		$this->assertStringContainsString( '1 disc order was paid and was not sent to Kunaki automatically', $this->mails[0]['body'] );
+		$this->assertStringContainsString( '1 disc order was not sent to Kunaki automatically because the Kunaki plugin had been inactive', $this->mails[0]['body'] );
 	}
 
 	public function test_held_orders_are_posted_to_slack_with_the_count() {
