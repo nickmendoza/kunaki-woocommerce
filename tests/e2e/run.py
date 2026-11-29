@@ -79,10 +79,10 @@ def admin():
     urllib.request.install_opener(b); b.open(B+'/wp-login.php').read(); b.open(urllib.request.Request(B+'/wp-login.php',data=d),timeout=60).read()
     U=B+'/wp-admin/admin.php?page=wc-settings&tab=kunaki'; h=b.open(U,timeout=60).read().decode()
     t('settings page loaded','kunaki_wc_password' in h,h[:200]); t('saved password absent from page HTML','S3cret-Stage-Pw!' not in h)
-    # The last storage mode's catch-up scan held 3 orders. Opening the Failures page answers the notice.
+    # The last storage mode's catch-up checks held 5 orders. Opening the Failures page answers the notice.
     # Checked on the WordPress dashboard, a page WooCommerce doesn't rearrange notices on.
     N='were not sent to Kunaki automatically'; D=B+'/wp-admin/index.php'; hi=b.open(D,timeout=60).read().decode()
-    t('catch-up notice is shown in wp-admin','id="wpbody"' in hi and N in hi and '3 disc orders' in hi,re.findall(r'[^<>]*disc order[^<>]*',hi)[:2] or hi[:200])
+    t('catch-up notice is shown in wp-admin','id="wpbody"' in hi and N in hi and '5 disc orders' in hi,re.findall(r'[^<>]*disc order[^<>]*',hi)[:2] or hi[:200])
     fp=b.open(B+'/wp-admin/admin.php?page=kunaki-failed-orders',timeout=60).read().decode(); t('Failures page loads','Kunaki Failed Orders' in fp,fp[:200])
     hi=b.open(D,timeout=60).read().decode(); t('catch-up notice is gone once the Failures page has been opened','id="wpbody"' in hi and N not in hi,hi[:200])
     m=re.search(r'<input[^>]*name="kunaki_wc_password"[^>]*>',h,re.S); t('password input value empty',m and 'value=""' in m.group(0),m and m.group(0))
@@ -160,6 +160,7 @@ for mode in ['disable','enable']:
     scen('catchup1'); wp('plugin','activate','kunaki-woocommerce'); st=json.loads(wp('option','get','kunaki_wc_catch_up','--format=json') or 'null')
     t('activation closes the window and leaves a scan pending',isinstance(st,dict) and st.get('to',0)>st.get('from',0)>0 and st.get('cursor')==0,st)
     scen('catchup2')
+    print('--- refunds between payment and submission'); scen('refund')
 admin(); stampede()
 print('--- WP-CLI command on real install'); print(wp('kunaki','sync','--dry-run')[:300]); print(wp('kunaki','sync')[:300])
 print('--- plugin compat'); print(wp('eval','echo wp_json_encode(\\Automattic\\WooCommerce\\Utilities\\FeaturesUtil::get_compatible_plugins_for_feature("cart_checkout_blocks"));'))

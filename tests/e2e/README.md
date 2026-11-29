@@ -38,4 +38,6 @@ All passwords and emails in these files are throwaway values for the disposable 
 - WordPress is served on `127.0.0.1:18088` while the checks run.
 - The container has no mail server. The alert checks capture mail with the `pre_wp_mail` filter and Slack posts with `pre_http_request`, so nothing is sent. The `sendmail: can't connect` line in the output comes from WooCommerce's own order emails and is harmless.
 - `mk()` in `s.php` gives an order a Kunaki shipping line unless its fourth argument is `false`. An order placed while the plugin is inactive has none, so the catch-up scenarios build some that way.
+- `mkq()` builds an order from product quantities and works out its totals, which `refund_line()` needs: WooCommerce won't refund more than an order's total. `mk()` leaves the total at zero.
+- The catch-up scan isn't finished until it has looked once more, five minutes after reactivation. The scenarios don't wait: they move the stored window ten minutes into the past and run the cron hook again.
 - To switch order storage, use `wp wc hpos enable` and `wp wc hpos disable`. `wp option update` doesn't switch it.

@@ -130,7 +130,7 @@ uninstall.php                            Cleanup on plugin deletion (order and p
 
 Order submission is triggered by the `woocommerce_order_status_processing` hook. Because that hook fires inside checkout and payment-gateway webhooks, it only queues a background `kunaki_wc_submit_order` action via Action Scheduler (bundled with WooCommerce); the Kunaki API call happens outside the payment request. The fulfillment handler collects Kunaki-linked line items, resolves the shipping description stored at checkout, maps the shipping address to Kunaki's format, and submits via the API client. The API client is stateless and injectable -- it reads credentials from `wp_options` by default but accepts constructor overrides for testing.
 
-Quantities leave out what has been refunded. An order can wait between payment and submission (a failure being retried, or the plugin being inactive), and Kunaki manufactures and bills whatever it is sent. A disc line refunded in full is not sent at all. If every disc on an order has been refunded, nothing is sent: an order that was listed as failed is taken off the Failures page with an order note saying why, and clicking Retry on it says the same. Only refunded quantities count. A refund that lowers a line's amount without a quantity does not change what is sent. Once an order has been sent, a refund changes nothing at Kunaki, and the order page says so.
+Quantities leave out what has been refunded. An order can wait between payment and submission (a failure being retried, or the plugin being inactive), and Kunaki manufactures and bills whatever it is sent. A disc line refunded in full is not sent at all. If every disc on an order has been refunded, nothing is sent: an order that was listed as failed is taken off the Failures page with an order note saying why, and clicking Retry on it says the same. Only refunded quantities count. A refund that lowers a line's amount without a quantity does not change what is sent. Once an order has been sent, a refund changes nothing at Kunaki, and an order note says so.
 
 ### Cron-Based Status Polling
 
@@ -269,7 +269,7 @@ The test suite runs entirely outside WordPress. No WordPress installation, no da
 
 This isolation strategy means tests execute in seconds, run in CI without infrastructure, and validate plugin logic without conflating it with WordPress behavior.
 
-529 unit tests cover:
+578 unit tests cover:
 
 | Area | What's Validated |
 |------|-----------------|
