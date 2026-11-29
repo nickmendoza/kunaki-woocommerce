@@ -34,6 +34,9 @@ class AlertsTest extends KunakiTestCase {
 	/** @var bool Whether the Slack request throws, as a filter on it might. */
 	private $slack_throws = false;
 
+	/** @var bool Whether admin_url() throws, as a filter on it might. The outage, password and catch-up messages link to wp-admin. */
+	private $admin_url_throws = false;
+
 	/** @var bool Whether queueing a job to run now throws, as older Action Scheduler does when its store fails. */
 	private $enqueue_throws = false;
 
@@ -65,6 +68,7 @@ class AlertsTest extends KunakiTestCase {
 		$this->slack_status    = 200;
 		$this->slack_error     = false;
 		$this->slack_throws    = false;
+		$this->admin_url_throws = false;
 		$this->enqueue_throws  = false;
 		$this->schedule_throws = false;
 		$this->jobs            = array();
@@ -1075,6 +1079,80 @@ class AlertsTest extends KunakiTestCase {
 		$this->assertTrue( $this->logged( 'blew up' ), 'The log is the only place the lost recovery alert shows.' );
 	}
 
+	// ── A message that throws while it is built ────────────────────────
+	//
+	// Something other than the two sends throws: a filter on a wp-admin URL,
+	// for one. Nobody received the alert, so it is handled as not delivered.
+
+	/**
+	 * @dataProvider ways_an_outage_alert_is_sent
+	 */
+	public function test_outage_alert_that_throws_while_being_built_is_sent_again_at_the_next_failed_check( $setup ) {
+		$this->enable_alerts();
+		$setup( $this );
+		$this->admin_url_throws = true;
+		$alerts                 = new Kunaki_Alerts();
+
+		$alerts->handle_circuit_opened();          // Must not throw into the request that noticed the outage.
+		$this->run_jobs();
+
+		$this->assertSame( array(), $this->mails );
+		$this->assertArrayNotHasKey( Kunaki_Alerts::OUTAGE_FLAG, $this->rows, 'An alert nobody received must not count as sent.' );
+		$this->assertTrue( $this->logged( 'admin_url filter blew up' ), 'The log is the only place the lost alert shows.' );
+
+		$this->admin_url_throws = false;
+		$alerts->handle_circuit_opened();          // The next failed recovery check.
+		$this->run_jobs();
+
+		$this->assertCount( 1, $this->mails, 'So the next failed check alerts again.' );
+		$this->assertArrayHasKey( Kunaki_Alerts::OUTAGE_FLAG, $this->rows );
+	}
+
+	public function ways_an_outage_alert_is_sent() {
+		return array(
+			'by its queued job'                           => array( function ( $test ) {} ),
+			'in the request, because nothing was queued'  => array( function ( $test ) {
+				$test->enqueue_return = 0;
+			} ),
+			'in the request, because queueing it threw'   => array( function ( $test ) {
+				$test->enqueue_throws = true;
+			} ),
+		);
+	}
+
+	public function test_password_alert_that_throws_while_being_built_is_sent_again_later() {
+		$this->enable_alerts();
+		$this->options['kunaki_wc_decrypt_failed'] = 'yes';
+		$this->admin_url_throws                    = true;
+
+		( new Kunaki_Alerts() )->handle_password_decrypt_failed();
+		$this->run_jobs();
+
+		$this->assertSame( array(), $this->mails );
+		$this->assertCount( 1, $this->jobs, 'Nothing else would bring this alert back.' );
+		$this->assertSame( array( 'password_unreadable', 0, '', 1 ), $this->jobs[0]['args'] );
+	}
+
+	public function test_email_that_was_delivered_still_counts_when_slack_cannot_be_reached_for_another_reason() {
+		// Email goes out, then reading the Slack setting throws.
+		$this->enable_alerts();
+		$test = $this;
+		Functions\when( 'get_option' )->alias( function ( $key, $default = false ) use ( $test ) {
+			if ( Kunaki_Alerts::OPT_SLACK_ENABLED === $key ) {
+				throw new \Error( 'option filter blew up' );
+			}
+			return array_key_exists( $key, $test->options ) ? $test->options[ $key ] : $default;
+		} );
+		$alerts = new Kunaki_Alerts();
+
+		$alerts->handle_circuit_opened();
+		$this->run_jobs();
+
+		$this->assertCount( 1, $this->mails );
+		$this->assertArrayHasKey( Kunaki_Alerts::OUTAGE_FLAG, $this->rows, 'Email delivered it, so the outage counts as reported.' );
+		$this->assertTrue( $this->logged( 'option filter blew up' ) );
+	}
+
 	// ── Queueing that throws ───────────────────────────────────────────
 	//
 	// Older Action Scheduler lets an error from its store through as an
@@ -1272,7 +1350,11 @@ class AlertsTest extends KunakiTestCase {
 		Functions\when( 'wp_specialchars_decode' )->alias( function ( $text ) {
 			return htmlspecialchars_decode( $text, ENT_QUOTES );
 		} );
-		Functions\when( 'admin_url' )->alias( function ( $path = '' ) {
+		Functions\when( 'admin_url' )->alias( function ( $path = '' ) use ( $test ) {
+			if ( $test->admin_url_throws ) {
+				// An \Error, not an \Exception: a type error in someone's filter is as likely.
+				throw new \Error( 'admin_url filter blew up' );
+			}
 			return 'https://example.test/wp-admin/' . ltrim( $path, '/' );
 		} );
 		Functions\when( '_n' )->alias( function ( $single, $plural, $number ) {

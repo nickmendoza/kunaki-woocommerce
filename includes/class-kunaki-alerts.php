@@ -227,31 +227,39 @@ class Kunaki_Alerts {
 			}
 		}
 
-		$message = $this->build_message( (string) $event, (int) $order_id, (string) $reason );
-		if ( null === $message ) {
-			Kunaki_Logger::info( 'Alert not sent: the problem was dealt with before it could be sent, or the order no longer exists.', array( 'event' => $event, 'order_id' => $order_id ) );
-			return;
-		}
-
 		$delivered = false;
 
-		// A send that throws (a mail plugin, a filter on the request) counts as
-		// not delivered. Left uncaught, it would skip the other channel, and
-		// the handling below for an alert that reached nobody.
-		if ( 'yes' === get_option( self::OPT_EMAIL_ENABLED, 'yes' ) ) {
-			try {
-				$delivered = $this->send_email( $this->site_tag() . ' ' . $message['title'], $message['body'] );
-			} catch ( \Throwable $e ) {
-				Kunaki_Logger::error( 'Alert email threw while sending.', array( 'error' => $e->getMessage() ) );
+		// Anything that throws from here on counts as not delivered, wherever it
+		// comes from: a filter on a wp-admin URL or on the order while the
+		// message is built, a mail plugin, a filter on the Slack request. Left
+		// uncaught, it would skip the handling below for an alert that reached
+		// nobody, and an outage would stay flagged as reported.
+		try {
+			$message = $this->build_message( (string) $event, (int) $order_id, (string) $reason );
+			if ( null === $message ) {
+				Kunaki_Logger::info( 'Alert not sent: the problem was dealt with before it could be sent, or the order no longer exists.', array( 'event' => $event, 'order_id' => $order_id ) );
+				return;
 			}
-		}
 
-		if ( 'yes' === get_option( self::OPT_SLACK_ENABLED, 'no' ) ) {
-			try {
-				$delivered = $this->send_slack( $message['title'], $message['body'], $message['fields'], $message['severity'] ) || $delivered;
-			} catch ( \Throwable $e ) {
-				Kunaki_Logger::error( 'Alert Slack threw while sending.', array( 'error' => $e->getMessage() ) );
+			// Each send has its own catch, so one that throws doesn't skip the
+			// other channel.
+			if ( 'yes' === get_option( self::OPT_EMAIL_ENABLED, 'yes' ) ) {
+				try {
+					$delivered = $this->send_email( $this->site_tag() . ' ' . $message['title'], $message['body'] );
+				} catch ( \Throwable $e ) {
+					Kunaki_Logger::error( 'Alert email threw while sending.', array( 'error' => $e->getMessage() ) );
+				}
 			}
+
+			if ( 'yes' === get_option( self::OPT_SLACK_ENABLED, 'no' ) ) {
+				try {
+					$delivered = $this->send_slack( $message['title'], $message['body'], $message['fields'], $message['severity'] ) || $delivered;
+				} catch ( \Throwable $e ) {
+					Kunaki_Logger::error( 'Alert Slack threw while sending.', array( 'error' => $e->getMessage() ) );
+				}
+			}
+		} catch ( \Throwable $e ) {
+			Kunaki_Logger::error( 'Alert threw while it was being built or sent.', array( 'event' => $event, 'error' => $e->getMessage() ) );
 		}
 
 		// An outage alert that reached nobody mustn't count as sent. Without
