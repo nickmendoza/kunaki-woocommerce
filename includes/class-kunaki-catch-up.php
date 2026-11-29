@@ -27,9 +27,12 @@ class Kunaki_Catch_Up {
 	const UNREPORTED_OPTION = 'kunaki_wc_catch_up_unreported';
 
 	/**
-	 * When the plugin last went inactive and came back ('off' and 'on'). The
-	 * window option above is deleted when its scan finishes; this stays, for
-	 * orders that were already waiting for a retry when the plugin went inactive.
+	 * The last time the plugin was inactive for a day or more: when it went
+	 * inactive and when it came back ('off' and 'on'). The window option above
+	 * is deleted when its scan finishes; this stays, for orders that were
+	 * already waiting for a retry when the plugin went inactive. A shorter
+	 * break is not recorded here, so it can't replace a long one whose waiting
+	 * orders the retry cron has not held yet.
 	 */
 	const LAST_GAP_OPTION = 'kunaki_wc_catch_up_last_gap';
 
@@ -122,7 +125,14 @@ class Kunaki_Catch_Up {
 		// with a scan already pending, the plugin was not inactive in between.
 		if ( empty( $state['to'] ) ) {
 			$off = ! empty( $state['off'] ) ? (int) $state['off'] : (int) $state['from'];
-			update_option( self::LAST_GAP_OPTION, array( 'off' => $off, 'on' => $now ), false );
+
+			// Only a break of a day or more is recorded. A short one right after
+			// it (off and on again before the retry cron has run) must not
+			// replace it: the orders that waited through the long break would
+			// be sent instead of held.
+			if ( self::is_long_gap( $off, $now ) ) {
+				update_option( self::LAST_GAP_OPTION, array( 'off' => $off, 'on' => $now ), false );
+			}
 		}
 
 		update_option(
@@ -146,8 +156,8 @@ class Kunaki_Catch_Up {
 	 * old, it may have been fulfilled by hand, so the retry cron holds it for a
 	 * person instead of sending it.
 	 *
-	 * @return int Unix time of that reactivation, or 0 if the last inactive
-	 *             period was shorter or was never recorded.
+	 * @return int Unix time of that reactivation, or 0 if the plugin has not
+	 *             been inactive that long, or it was never recorded.
 	 */
 	public static function long_gap_ended_at() {
 		$gap = get_option( self::LAST_GAP_OPTION );
@@ -155,8 +165,22 @@ class Kunaki_Catch_Up {
 			return 0;
 		}
 
+		// Checked on the way out as well as on the way in: what is stored may
+		// not have come from mark_activated().
 		$on = (int) $gap['on'];
-		return $on - (int) $gap['off'] >= self::AUTO_SEND_MAX_WAIT ? $on : 0;
+		return self::is_long_gap( (int) $gap['off'], $on ) ? $on : 0;
+	}
+
+	/**
+	 * Whether the plugin was inactive long enough that an order waiting through
+	 * it may have been fulfilled by hand.
+	 *
+	 * @param int $off Unix time the plugin went inactive.
+	 * @param int $on  Unix time it came back.
+	 * @return bool
+	 */
+	private static function is_long_gap( $off, $on ) {
+		return $on - $off >= self::AUTO_SEND_MAX_WAIT;
 	}
 
 	/**

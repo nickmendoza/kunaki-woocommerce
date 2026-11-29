@@ -232,6 +232,23 @@ case 'alerts':
  foreach($pending() as $a) ActionScheduler::store()->cancel_action($a);
  delete_option('kunaki_wc_circuit_breaker'); delete_option('kunaki_wc_alert_outage_open');
 
+ // The message throws while it is built: a filter on admin_url(), which the outage alert links through. Nobody was told, so the outage must not count as reported.
+ $GLOBALS['url_throws']=false; add_filter('admin_url',function($u){ if($GLOBALS['url_throws']) throw new RuntimeException('admin_url filter blew up'); return $u; });
+ // Built during the request, because the alert couldn't be queued.
+ $reset(); $GLOBALS['url_throws']=true; $GLOBALS['queue_throws']='now';
+ for($i=0;$i<$threshold;$i++) $cb->post_request(new WP_Error('http_request_failed','mock outage'));
+ $GLOBALS['queue_throws']=''; $GLOBALS['url_throws']=false;
+ t('outage alert that throws while built during the request does not count as sent', !$GLOBALS['mails'] && null===$flag() && !$pending(), [$subjects(),$flag(),count($pending())]);
+ // Built by its queued job. The job finishes instead of failing.
+ delete_option('kunaki_wc_circuit_breaker'); delete_option('kunaki_wc_alert_outage_open'); $before=$failed();
+ for($i=0;$i<$threshold;$i++) $cb->post_request(new WP_Error('http_request_failed','mock outage'));
+ $GLOBALS['url_throws']=true; $run_alerts(); $GLOBALS['url_throws']=false;
+ t('outage alert that throws while built by its job does not count as sent', !$GLOBALS['mails'] && null===$flag() && $before===$failed(), [$subjects(),$flag(),$before,$failed()]);
+ update_option('kunaki_wc_circuit_breaker',wp_json_encode(['state'=>'half_open','failure_count'=>$threshold,'last_failure_at'=>time(),'opened_at'=>time()-999]),false);
+ $cb->post_request(new WP_Error('http_request_failed','still down')); $run_alerts();
+ t('next failed check sends that outage alert', 1===count($GLOBALS['mails']) && false!==strpos($GLOBALS['mails'][0]['subject'],'outage') && null!==$flag(), [$subjects(),$flag()]);
+ delete_option('kunaki_wc_circuit_breaker'); delete_option('kunaki_wc_alert_outage_open');
+
  // The saved password can't be decrypted, as after a change of salts: one alert, and orders wait for it to be entered again.
  $reset(); global $wpdb; $wpdb->update($wpdb->options,['option_value'=>base64_encode(random_bytes(48))],['option_name'=>'kunaki_wc_password']); wp_cache_flush();
  new Kunaki_API_Client(); // Any use of the API reads the password, a shopper's shipping rates included.
