@@ -1253,7 +1253,10 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			return true;
 		} );
 		Functions\when( 'delete_option' )->alias( function ( $key ) use ( $options ) {
-			unset( $options[ $key ] );
+			// Before PHP 8.1, unsetting a key an ArrayObject doesn't have raises a notice.
+			if ( isset( $options[ $key ] ) ) {
+				unset( $options[ $key ] );
+			}
 			return true;
 		} );
 		return $options;
@@ -1275,7 +1278,10 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			$meta[ $key ] = $value;
 		} );
 		$order->shouldReceive( 'delete_meta_data' )->andReturnUsing( function ( $key ) use ( $meta ) {
-			unset( $meta[ $key ] );
+			// Before PHP 8.1, unsetting a key an ArrayObject doesn't have raises a notice.
+			if ( isset( $meta[ $key ] ) ) {
+				unset( $meta[ $key ] );
+			}
 		} );
 		$order->shouldReceive( 'save' )->andReturn( 100 );
 		$test = $this;
