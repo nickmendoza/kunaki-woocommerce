@@ -35,6 +35,40 @@ class PluginHooksTest extends KunakiTestCase {
 		$this->assertLessThan( strpos( $source, 'register_deactivation_hook(' ), $require );
 	}
 
+	// ── Update notices ─────────────────────────────────────────────────
+	//
+	// The same goes for the update checker: the main file starts it, and a
+	// main file that didn't would pass every other test.
+
+	public function test_the_update_checker_starts_whether_or_not_woocommerce_is_active() {
+		// A fix may be the very thing a store with WooCommerce switched off is
+		// waiting for, so this can't sit with the classes loaded on plugins_loaded.
+		$source = $this->source();
+		$start  = strpos( $source, 'Kunaki_Updater::init( __FILE__ );' );
+
+		$this->assertNotFalse( $start );
+		$this->assertLessThan( strpos( $source, 'function kunaki_wc_check_woocommerce()' ), $start );
+		$this->assertLessThan( strpos( $source, "add_action( 'plugins_loaded'" ), $start );
+	}
+
+	public function test_the_updater_file_is_optional() {
+		// A build without it (one for WordPress.org, say) must still load.
+		$this->assertStringContainsString(
+			"if ( is_readable( __DIR__ . '/includes/class-kunaki-updater.php' ) ) {\n"
+			. "\trequire_once __DIR__ . '/includes/class-kunaki-updater.php';\n"
+			. "\tKunaki_Updater::init( __FILE__ );\n"
+			. '}',
+			$this->source()
+		);
+	}
+
+	public function test_the_update_uri_header_names_the_repository_the_checker_asks() {
+		// The header tells WordPress.org this plugin isn't one of its own, for
+		// an install where the library is missing.
+		$this->assertSame( 1, preg_match( '/^ \* Update URI:\s+(\S+)$/m', $this->source(), $match ) );
+		$this->assertSame( rtrim( \Kunaki_Updater::REPOSITORY, '/' ), $match[1] );
+	}
+
 	private function source() {
 		return (string) file_get_contents( dirname( __DIR__, 2 ) . '/kunaki-woocommerce.php' );
 	}

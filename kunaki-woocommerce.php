@@ -14,6 +14,7 @@
  * Requires PHP: 7.4
  * WC requires at least: 6.0
  * WC tested up to: 11.2
+ * Update URI:  https://github.com/nickmendoza/kunaki-woocommerce
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -23,6 +24,15 @@ define( 'KUNAKI_WC_PLUGIN_FILE', __FILE__ );
 define( 'KUNAKI_WC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'KUNAKI_WC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'KUNAKI_WC_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
+
+// Update notices in wp-admin, from GitHub releases. Started here, not with the
+// other classes, so an update is still offered while WooCommerce is inactive.
+// The file is optional: a build without it shows no update notices and is
+// otherwise the same.
+if ( is_readable( __DIR__ . '/includes/class-kunaki-updater.php' ) ) {
+	require_once __DIR__ . '/includes/class-kunaki-updater.php';
+	Kunaki_Updater::init( __FILE__ );
+}
 
 // Declare HPOS and cart/checkout blocks compatibility.
 add_action( 'before_woocommerce_init', function () {

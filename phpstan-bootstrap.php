@@ -51,6 +51,8 @@ function is_wp_error( $thing ): bool { return $thing instanceof WP_Error; }
 function get_option( string $key, $default = false ) { return $default; }
 function update_option( string $key, $value, $autoload = null ): bool { return true; }
 function delete_option( string $key ): bool { return true; }
+function delete_site_option( string $key ): bool { return true; }
+function delete_site_transient( string $key ): bool { return true; }
 function get_post_meta( int $post_id, string $key = '', bool $single = false ) { return ''; }
 function update_post_meta( int $post_id, string $key, $value ): bool { return true; }
 function delete_post_meta( int $post_id, string $key ): bool { return true; }
