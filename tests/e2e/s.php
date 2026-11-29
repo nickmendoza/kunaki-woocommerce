@@ -1,9 +1,17 @@
 <?php
 // Runs inside WP-CLI in the disposable container. Args via env SCEN.
 function t($n,$ok,$x=''){ echo ($ok?'PASS':'FAIL')." [".(\Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled()?'hpos':'legacy')."] $n".($ok?'':"  -- ".print_r($x,true))."\n"; }
-function mk($pid,$vid=0,$status=null){ $o=wc_create_order(); $p=wc_get_product($vid?:$pid); $o->add_product($p,1);
+// $kunaki_line=false builds what an order placed with the plugin inactive looks like: another shipping method, no Kunaki choice.
+function mk($pid,$vid=0,$status=null,$kunaki_line=true){ $o=wc_create_order(); $p=wc_get_product($vid?:$pid); $o->add_product($p,1);
  $o->set_shipping_first_name('A');$o->set_shipping_last_name('B');$o->set_shipping_address_1('1 St');$o->set_shipping_city('NYC');$o->set_shipping_state('NY');$o->set_shipping_postcode('10001');$o->set_shipping_country('US');
- $s=new WC_Order_Item_Shipping(); $s->set_method_id('kunaki_shipping'); $s->set_method_title('USPS'); $s->add_meta_data('kunaki_shipping_description','USPS First Class Mail'); $o->add_item($s); $o->save(); if($status){$o->set_status($status);$o->save();} return $o->get_id(); }
+ $s=new WC_Order_Item_Shipping(); if($kunaki_line){ $s->set_method_id('kunaki_shipping'); $s->set_method_title('USPS'); $s->add_meta_data('kunaki_shipping_description','USPS First Class Mail'); } else { $s->set_method_id('flat_rate'); $s->set_method_title('Flat rate'); } $o->add_item($s); $o->save(); if($status){$o->set_status($status);$o->save();} return $o->get_id(); }
+// An order with [product id => quantity] lines. Returns [order id, [product id => order item id]].
+function mkq($lines,$status=null,$kunaki_line=true){ $o=wc_create_order(); $it=[]; foreach($lines as $pid=>$q){ $it[$pid]=$o->add_product(wc_get_product($pid),$q); }
+ $o->set_shipping_first_name('A');$o->set_shipping_last_name('B');$o->set_shipping_address_1('1 St');$o->set_shipping_city('NYC');$o->set_shipping_state('NY');$o->set_shipping_postcode('10001');$o->set_shipping_country('US');
+ $s=new WC_Order_Item_Shipping(); if($kunaki_line){ $s->set_method_id('kunaki_shipping'); $s->set_method_title('USPS'); $s->add_meta_data('kunaki_shipping_description','USPS First Class Mail'); } else { $s->set_method_id('flat_rate'); $s->set_method_title('Flat rate'); } $o->add_item($s);
+ $o->calculate_totals(); $o->save(); if($status){$o->set_status($status);$o->save();} return [$o->get_id(),$it]; }
+// Refund $qty of one line, the way the admin's refund box does. Returns the refund, or a WP_Error.
+function refund_line($order_id,$item_id,$qty){ $o=wc_get_order($order_id); $i=$o->get_item($item_id); $amt=round((float)$i->get_total()/$i->get_quantity()*$qty,2); return wc_create_refund(['order_id'=>$order_id,'amount'=>$amt,'line_items'=>[$item_id=>['qty'=>$qty,'refund_total'=>$amt]]]); }
 function run_queue(){ $n=0; foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','group'=>'kunaki-woocommerce','status'=>'pending','per_page'=>-1],'ids') as $id){ ActionScheduler::runner()->process_action($id,'stage'); $n++; } return $n; }
 function log_has($s){ foreach(get_option('mock_kunaki_log',[]) as $b) if(strpos($b,$s)!==false) return true; return false; }
 $ids=get_option('stage_ids');
@@ -243,6 +251,161 @@ case 'listener':
  $a=$spent(); $b=$spent(); $threw='';
  try { do_action('kunaki_wc_retry_failed_orders'); } catch(Throwable $e){ $threw=$e->getMessage(); }
  t('retry run finishes when an order listener throws', ''===$threw && 'yes'===wc_get_order($a)->get_meta('_kunaki_fulfillment_exhausted') && 'yes'===wc_get_order($b)->get_meta('_kunaki_fulfillment_exhausted'), [$threw,wc_get_order($a)->get_meta('_kunaki_fulfillment_exhausted'),wc_get_order($b)->get_meta('_kunaki_fulfillment_exhausted')]);
+ break;
+case 'catchup1':
+ // The plugin is deactivated while this runs, so no plugin class may be used here.
+ t('catch-up: the plugin is inactive while these orders are paid', !class_exists('Kunaki_Order_Fulfillment'));
+ foreach(wc_get_orders(['status'=>['processing'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ update_option('mock_kunaki_mode','ok'); delete_option('kunaki_wc_circuit_breaker'); delete_option('mock_kunaki_two_rates'); delete_option('kunaki_wc_catch_up_notice'); delete_option('kunaki_wc_catch_up_unreported');
+ // Backdate the start of the gap so the older orders below fall inside it.
+ update_option('kunaki_wc_catch_up',['from'=>time()-60*DAY_IN_SECONDS],false);
+ $paid=function($id,$ago){ $o=wc_get_order($id); $o->set_date_paid(time()-$ago); $o->save(); return $id; };
+ $c=[];
+ $c['a']=mk($ids['disc'],0,'processing');                               // paid now, Kunaki shipping from checkout
+ $c['b']=$paid(mk($ids['disc'],0,'processing'),3*DAY_IN_SECONDS);       // paid 3 days ago
+ $c['c']=$paid(mk($ids['disc'],0,'processing'),40*DAY_IN_SECONDS);      // older than the scan looks
+ $c['d']=mk($ids['album'],$ids['var']['Sticker'],'processing');         // no discs
+ $c['e']=mk($ids['disc'],0,'processing',false);                         // paid now, placed while inactive: no Kunaki shipping
+ $c['f']=mk($ids['disc'],0,'processing',false);
+ // Paid now with Kunaki shipping, so the scan would send these. catchup2 gives each a reason to be left alone.
+ $c['h']=mk($ids['disc'],0,'processing'); $c['i']=mk($ids['disc'],0,'processing'); $c['j']=mk($ids['disc'],0,'processing');
+ // What 1.4.0 left on an order with no Kunaki shipping line: failed for good, never told what Retry would do.
+ $c['g']=mk($ids['disc'],0,'processing',false); $o=wc_get_order($c['g']); $o->update_meta_data('_kunaki_fulfillment_exhausted','yes'); $o->update_meta_data('_kunaki_fulfillment_last_error','No matching Kunaki shipping method found on this order.'); $o->save();
+ // Part-way through its retries when the plugin went inactive, three days ago by its last failure.
+ $c['m']=mk($ids['disc'],0,'processing'); $o=wc_get_order($c['m']); $o->update_meta_data('_kunaki_fulfillment_error','Connection timed out'); $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c',time()-3*DAY_IN_SECONDS)); $o->update_meta_data('_kunaki_fulfillment_attempts',1); $o->save();
+ // A disc and a sticker, paid now. The disc is refunded before the plugin comes back, so there is nothing left to send. The sticker keeps the order in Processing.
+ list($c['r'],$it)=mkq([$ids['disc']=>1,$ids['var']['Sticker']=>1],'processing'); $rf=refund_line($c['r'],$it[$ids['disc']],1); $ro=wc_get_order($c['r']);
+ t('catch-up: a disc is refunded while the plugin is inactive, and its order stays in Processing', !is_wp_error($rf) && 'processing'===$ro->get_status() && -1===$ro->get_qty_refunded_for_item($it[$ids['disc']]), is_wp_error($rf)?$rf->get_error_message():[$ro->get_status(),$ro->get_qty_refunded_for_item($it[$ids['disc']])]);
+ update_option('stage_catchup',$c,false); delete_option('mock_kunaki_log');
+ $a=wc_get_order($c['a']);
+ t('catch-up: an order paid while inactive gets a paid date', (bool)$a->get_date_paid());
+ t('catch-up: an order paid while inactive has no Kunaki record and nothing queued', ''===(string)$a->get_meta('_kunaki_submitted') && ''===(string)$a->get_meta('_kunaki_fulfillment_error') && !as_next_scheduled_action('kunaki_wc_submit_order',['order_id'=>$c['a']],'kunaki-woocommerce'), $a->get_meta_data());
+ break;
+case 'catchup2':
+ $c=get_option('stage_catchup'); $f=new Kunaki_Order_Fulfillment();
+ $m=function($id,$k){ return (string)wc_get_order($id)->get_meta($k); };
+ $kmeta=function($id){ return array_values(array_filter(array_map(fn($d)=>$d->key,wc_get_order($id)->get_meta_data()),fn($k)=>0===strpos($k,'_kunaki'))); };
+ $pending=function(){ return as_get_scheduled_actions(['hook'=>'kunaki_wc_send_alert','status'=>'pending','per_page'=>-1],'ids'); };
+ $log=function(){ return get_option('mock_kunaki_log',[]); };
+ $listed=function(){ return array_map(fn($o)=>$o->get_id(),(new Kunaki_Retry_Queue())->get_failed_orders()); };
+ // The alerts case leaves alerts off. Turn email alerts on so the alert for a held order is exercised.
+ update_option('kunaki_wc_alert_email_address','ops@example.com'); update_option('kunaki_wc_alert_email_enabled','yes'); update_option('kunaki_wc_alerts_enabled','yes');
+ // Three orders the scan must leave alone, for reasons unit tests can only fake: a submission queued in
+ // Action Scheduler, a held submission lock, and a durable "submitted" marker.
+ global $wpdb; $row=function($name,$value) use($wpdb){ $wpdb->query($wpdb->prepare("INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",$name,$value)); };
+ as_enqueue_async_action('kunaki_wc_submit_order',['order_id'=>$c['h']],'kunaki-woocommerce'); $row('_kunaki_lock_'.$c['i'],(string)(time()+300)); $row('_kunaki_submitted_'.$c['j'],'KUNHAND');
+ $untouched=function() use($c,$kmeta){ return !$kmeta($c['h']) && !$kmeta($c['i']) && !$kmeta($c['j']); };
+ // As if the cron ran in the very second the plugin came back, after 60 days off. The order the scan hands over for sending
+ // is then recorded in that second, and must not be taken for one that was already waiting when the plugin went inactive.
+ update_option('kunaki_wc_catch_up_last_gap',['off'=>time()-60*DAY_IN_SECONDS,'on'=>time()],false);
+ do_action('kunaki_wc_retry_failed_orders');
+ t('catch-up: recent order with Kunaki shipping is sent automatically', 'yes'===$m($c['a'],'_kunaki_submitted') && log_has('<Order>'), $kmeta($c['a']));
+ $an=implode("\n",array_map(fn($n)=>$n->content,wc_get_order_notes(['order_id'=>$c['a']])));
+ t('catch-up: that order went through the scan, then the retry cron', false!==strpos($an,'It will be sent to Kunaki automatically') && false!==strpos($an,'Order submitted to Kunaki successfully'), $an);
+ t('catch-up: orders with a queued submission, a lock or a durable marker are left alone', $untouched(), [$kmeta($c['h']),$kmeta($c['i']),$kmeta($c['j'])]);
+ t('catch-up: order paid 3 days ago is held, not sent', ''===$m($c['b'],'_kunaki_submitted') && 'yes'===$m($c['b'],'_kunaki_fulfillment_exhausted') && false!==strpos($m($c['b'],'_kunaki_fulfillment_last_error'),'more than a day'), $kmeta($c['b']));
+ foreach(['e','f'] as $k) t("catch-up: recent order ($k) with no Kunaki shipping is held, not sent", ''===$m($c[$k],'_kunaki_submitted') && 'yes'===$m($c[$k],'_kunaki_fulfillment_exhausted') && 'yes'===$m($c[$k],'_kunaki_needs_shipping') && false!==strpos($m($c[$k],'_kunaki_fulfillment_last_error'),'cheapest'), $kmeta($c[$k]));
+ t('catch-up: only the one order was sent, and Kunaki was never asked for rates', 1===count($log()) && !log_has('<ShippingOptions'), $log());
+ t('catch-up: order paid 40 days ago is outside the window', !$kmeta($c['c']), $kmeta($c['c']));
+ t('catch-up: order with no discs is ignored', !$kmeta($c['d']), $kmeta($c['d']));
+ t('catch-up: order that already had a record is left alone', 'No matching Kunaki shipping method found on this order.'===$m($c['g'],'_kunaki_fulfillment_last_error') && ''===$m($c['g'],'_kunaki_needs_shipping'), $kmeta($c['g']));
+ t('catch-up: an order that was already waiting for a retry is held after a long break, not sent', ''===$m($c['m'],'_kunaki_submitted') && 'yes'===$m($c['m'],'_kunaki_fulfillment_exhausted') && ''===$m($c['m'],'_kunaki_fulfillment_error') && false!==strpos($m($c['m'],'_kunaki_fulfillment_last_error'),'inactive for a day or more'), $kmeta($c['m']));
+ t('catch-up: an order whose disc was refunded while the plugin was off is left alone', !$kmeta($c['r']), $kmeta($c['r']));
+ t('catch-up: held orders are on the Failures page', !array_diff([$c['b'],$c['e'],$c['f'],$c['m']],$listed()) && !in_array($c['r'],$listed(),true), $listed());
+ t('catch-up: the notice counts the 4 held orders', 4===(int)get_option('kunaki_wc_catch_up_notice'), get_option('kunaki_wc_catch_up_notice'));
+ // A checkout that was under way at reactivation can still be paid, so the scan looks once more after five minutes.
+ $st=get_option('kunaki_wc_catch_up');
+ t('catch-up: the scan stays pending for a second look', is_array($st) && 0===($st['cursor']??null) && isset($st['floor']) && !isset($st['reach']), $st);
+ // Ten minutes on, as the scan sees it: its window is ten minutes further in the past.
+ if(is_array($st)){ foreach(['from','to','floor'] as $k2) $st[$k2]-=600; update_option('kunaki_wc_catch_up',$st,false); } do_action('kunaki_wc_retry_failed_orders');
+ t('catch-up: the second look finishes the scan and changes nothing', false===get_option('kunaki_wc_catch_up') && 4===(int)get_option('kunaki_wc_catch_up_notice') && 1===count($log()), [get_option('kunaki_wc_catch_up'),get_option('kunaki_wc_catch_up_notice'),count($log())]);
+ // One alert for the four held orders, not one each. No mail server here, so the mail is captured, and so is a Slack post if the alerts case left Slack on.
+ $GLOBALS['mails']=[]; add_filter('pre_wp_mail',function($r,$a){ if('ops@example.com'===($a['to']??'')) $GLOBALS['mails'][]=$a; return true; },10,2);
+ add_filter('pre_http_request',function($r,$args,$url){ return false===strpos($url,'slack') ? $r : ['headers'=>[],'body'=>'ok','response'=>['code'=>200,'message'=>'OK'],'cookies'=>[]]; },5,3);
+ $q=$pending(); $qa=$q ? ActionScheduler::store()->fetch_action(reset($q))->get_args() : [];
+ t('catch-up: the held orders raise one alert between them, not one each', 1===count($q) && 'catch_up_orders_held'===($qa[0]??''), [count($q),$qa]);
+ foreach($q as $x) ActionScheduler::runner()->process_action($x,'stage');
+ $mail=$GLOBALS['mails'][0]??['subject'=>'','message'=>''];
+ t('catch-up: that alert says how many orders are waiting and links to the Failures page', 1===count($GLOBALS['mails']) && false!==strpos($mail['subject'],'4 orders are waiting to be sent to Kunaki') && false!==strpos($mail['message'],'4 disc orders were not sent to Kunaki automatically') && false!==strpos($mail['message'],'page=kunaki-failed-orders') && !$pending(), $GLOBALS['mails']);
+ $snap=function() use($c,$m){ $s=[]; foreach(['b','e','f','m'] as $k) foreach(['_kunaki_submitted','_kunaki_fulfillment_exhausted','_kunaki_fulfillment_last_error','_kunaki_fulfillment_failed_at','_kunaki_fulfillment_error','_kunaki_chosen_shipping'] as $key) $s[]=$m($c[$k],$key); return $s; };
+ // Replay the whole window, as a scan that was interrupted and started again would.
+ $s1=$snap(); $n1=count($log()); update_option('kunaki_wc_catch_up',['from'=>time()-60*DAY_IN_SECONDS,'to'=>time(),'cursor'=>0,'sent'=>0,'held'=>0],false); do_action('kunaki_wc_retry_failed_orders');
+ t('catch-up: scanning the same window again changes nothing', $s1===$snap() && $n1===count($log()) && 4===(int)get_option('kunaki_wc_catch_up_notice') && is_array(get_option('kunaki_wc_catch_up')) && $untouched() && !$kmeta($c['c']) && !$kmeta($c['d']) && !$kmeta($c['r']), [$n1,count($log()),get_option('kunaki_wc_catch_up_notice'),get_option('kunaki_wc_catch_up')]);
+ // Alerts are still on here, so this would catch a second alert for orders that were already reported.
+ t('catch-up: the second scan raises no alert', !$pending() && 1===count($GLOBALS['mails']), [count($pending()),count($GLOBALS['mails'])]);
+ update_option('kunaki_wc_alerts_enabled','no');
+ // Done with the three orders that were only there to be skipped.
+ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $q) ActionScheduler::store()->cancel_action($q);
+ $wpdb->delete($wpdb->options,['option_name'=>'_kunaki_lock_'.$c['i']]); $wpdb->delete($wpdb->options,['option_name'=>'_kunaki_submitted_'.$c['j']]);
+ foreach(['h','i','j'] as $k) wc_get_order($c[$k])->update_status('cancelled');
+ // The five minutes before the deactivation, on a window that closed ten minutes ago, so one run finishes it.
+ // An order paid in them can have had its submission queued too late to be handed over: no record, and a paid date before the gap.
+ $T=time()-2*DAY_IN_SECONDS; $back=function($id,$at){ $o=wc_get_order($id); $o->set_date_paid($at); $o->save(); return $id; };
+ $c['k']=$back(mk($ids['disc'],0,'processing'),$T-120); $c['l']=$back(mk($ids['disc'],0,'processing'),$T-600);
+ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $q) ActionScheduler::store()->cancel_action($q);
+ update_option('kunaki_wc_catch_up',['from'=>$T,'to'=>time()-600,'cursor'=>0,'sent'=>0,'held'=>0],false); do_action('kunaki_wc_retry_failed_orders');
+ t('catch-up: an order paid two minutes before the plugin went inactive, with no record, is picked up', 'yes'===$m($c['k'],'_kunaki_fulfillment_exhausted') && false!==strpos($m($c['k'],'_kunaki_fulfillment_last_error'),'more than a day'), $kmeta($c['k']));
+ t('catch-up: an order paid ten minutes before it is outside the window', !$kmeta($c['l']), $kmeta($c['l']));
+ t('catch-up: a window that closed more than five minutes ago is finished in one run', false===get_option('kunaki_wc_catch_up') && 5===(int)get_option('kunaki_wc_catch_up_notice'), [get_option('kunaki_wc_catch_up'),get_option('kunaki_wc_catch_up_notice')]);
+ wc_get_order($c['l'])->update_status('cancelled');
+ // Retry on the held order that has shipping from checkout.
+ delete_option('mock_kunaki_log'); $r=$f->prepare_for_retry($c['b']);
+ t('catch-up: Retry sends the order held for its age', true===$r && 'yes'===$m($c['b'],'_kunaki_submitted'), $r);
+ t('catch-up: Retry on an order with Kunaki shipping makes no rate lookup', 1===count($log()) && log_has('<Order>') && !log_has('<ShippingOptions'), $log());
+ // Retry while Kunaki can't be reached.
+ update_option('mock_kunaki_mode','down'); $was=[$m($c['f'],'_kunaki_fulfillment_exhausted'),$m($c['f'],'_kunaki_fulfillment_last_error'),$m($c['f'],'_kunaki_fulfillment_failed_at')]; $r=$f->prepare_for_retry($c['f']);
+ t('catch-up: Retry with Kunaki unreachable sends nothing and says why', is_wp_error($r) && ''!==$r->get_error_message() && ''===$m($c['f'],'_kunaki_submitted'), $r);
+ t('catch-up: that order keeps its record and stays on the Failures page', 'yes'===$was[0] && $was===[$m($c['f'],'_kunaki_fulfillment_exhausted'),$m($c['f'],'_kunaki_fulfillment_last_error'),$m($c['f'],'_kunaki_fulfillment_failed_at')] && ''===$m($c['f'],'_kunaki_chosen_shipping') && in_array($c['f'],$listed(),true), [$kmeta($c['f']),$listed()]);
+ update_option('mock_kunaki_mode','ok'); delete_option('kunaki_wc_circuit_breaker');
+ // Retry on an order with no Kunaki shipping: the dearer rate is listed first.
+ update_option('mock_kunaki_two_rates',1); delete_option('mock_kunaki_log'); $r=$f->prepare_for_retry($c['e']); $l=$log();
+ t('catch-up: Retry sends the order that had no Kunaki shipping', true===$r && 'yes'===$m($c['e'],'_kunaki_submitted'), $r);
+ t('catch-up: it asks Kunaki for rates, then orders', 2===count($l) && 0===strpos($l[0],'<ShippingOptions') && 0===strpos($l[1],'<Order>'), $l);
+ t('catch-up: the cheaper rate is used although it is listed second', isset($l[1]) && false!==strpos($l[1],'<ShippingDescription>USPS First Class Mail</ShippingDescription>') && false===strpos($l[1],'UPS Ground'), $l);
+ t('catch-up: the choice is stored on the order', 'USPS First Class Mail'===$m($c['e'],'_kunaki_chosen_shipping'), $kmeta($c['e']));
+ $notes=implode("\n",array_map(fn($n)=>$n->content,wc_get_order_notes(['order_id'=>$c['e']])));
+ t('catch-up: the order note names the option, its delivery time and its price', false!==strpos($notes,'Sending it with the cheapest Kunaki option for its address: USPS First Class Mail (2-5 business days), Kunaki price 6.29.'), $notes);
+ // Retry on the failure from before this version: its message never said Retry would choose shipping.
+ delete_option('mock_kunaki_log'); $r=$f->prepare_for_retry($c['g']);
+ t('catch-up: first Retry on an older failure sends nothing and explains', is_wp_error($r) && false!==strpos($r->get_error_message(),'cheapest') && !$log() && ''===$m($c['g'],'_kunaki_submitted') && 'yes'===$m($c['g'],'_kunaki_needs_shipping'), [$r,$log()]);
+ $r=$f->prepare_for_retry($c['g']); t('catch-up: second Retry sends it', true===$r && 'yes'===$m($c['g'],'_kunaki_submitted'), $r);
+ $r=$f->prepare_for_retry($c['f']); t('catch-up: the order whose lookup failed is sent by a later Retry', true===$r && 'yes'===$m($c['f'],'_kunaki_submitted'), $r);
+ delete_option('mock_kunaki_two_rates');
+ // The order that was held after waiting through the break is sent by a click, like any other held order.
+ delete_option('mock_kunaki_log'); $r=$f->prepare_for_retry($c['m']);
+ t('catch-up: Retry sends the order that was held after waiting', true===$r && 'yes'===$m($c['m'],'_kunaki_submitted') && 1===count($log()) && !log_has('<ShippingOptions'), [$r,$log()]);
+ t('catch-up: no alert jobs are left queued', !$pending(), count($pending()));
+ break;
+case 'refund':
+ // Refunds made between payment and submission. Kunaki manufactures and bills whatever it is sent.
+ $f=new Kunaki_Order_Fulfillment(); update_option('mock_kunaki_mode','ok'); delete_option('kunaki_wc_circuit_breaker'); delete_option('mock_kunaki_two_rates');
+ $m=function($id,$k){ return (string)wc_get_order($id)->get_meta($k); };
+ $log=function(){ return get_option('mock_kunaki_log',[]); };
+ $listed=function(){ return array_map(fn($o)=>$o->get_id(),(new Kunaki_Retry_Queue())->get_failed_orders()); };
+ $notes=function($id){ return implode("\n",array_map(fn($n)=>$n->content,wc_get_order_notes(['order_id'=>$id]))); };
+ $cancel_queued=function(){ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $q) ActionScheduler::store()->cancel_action($q); };
+ $disc=$ids['disc']; $sticker=$ids['var']['Sticker'];
+ // Three copies, one refunded before the order is sent.
+ list($id,$it)=mkq([$disc=>3]); $rf=refund_line($id,$it[$disc],1);
+ t('refund: one of three copies is refunded before the order is sent', !is_wp_error($rf) && -1===wc_get_order($id)->get_qty_refunded_for_item($it[$disc]), is_wp_error($rf)?$rf->get_error_message():wc_get_order($id)->get_qty_refunded_for_item($it[$disc]));
+ delete_option('mock_kunaki_log'); $o=wc_get_order($id); $o->set_status('processing'); $o->save(); run_queue();
+ t('refund: Kunaki is sent the two copies that are left', 'yes'===$m($id,'_kunaki_submitted') && 1===count($log()) && false!==strpos($log()[0],'<ProductId>PXSIMPLE01</ProductId><Quantity>2</Quantity>'), $log());
+ // A disc and a sticker, held for a click. Then the disc is refunded. The sticker keeps the order in Processing.
+ list($id,$it)=mkq([$disc=>1,$sticker=>1],'processing'); $cancel_queued();
+ $o=wc_get_order($id); $o->update_meta_data('_kunaki_fulfillment_exhausted','yes'); $o->update_meta_data('_kunaki_fulfillment_last_error','Held for a click.'); $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c')); $o->save();
+ $rf=refund_line($id,$it[$disc],1);
+ t('refund: a held order whose disc is refunded is still in Processing and still listed', !is_wp_error($rf) && 'processing'===wc_get_order($id)->get_status() && in_array($id,$listed(),true), is_wp_error($rf)?$rf->get_error_message():[wc_get_order($id)->get_status(),$listed()]);
+ delete_option('mock_kunaki_log'); $r=$f->prepare_for_retry($id);
+ t('refund: Retry on an order with every disc refunded sends nothing and says why', is_wp_error($r) && false!==strpos($r->get_error_message(),'has been refunded') && !$log() && ''===$m($id,'_kunaki_submitted'), [$r,$log()]);
+ t('refund: that order leaves the Failures page, with a note', !in_array($id,$listed(),true) && ''===$m($id,'_kunaki_fulfillment_exhausted') && false!==strpos($notes($id),'Every Kunaki disc on this order has been refunded'), [$listed(),$notes($id)]);
+ // The same for an order the retry cron is retrying: both copies of its disc are refunded.
+ list($id,$it)=mkq([$disc=>2,$sticker=>1],'processing'); $cancel_queued();
+ $o=wc_get_order($id); $o->update_meta_data('_kunaki_fulfillment_error','Connection timed out'); $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c')); $o->save();
+ $rf=refund_line($id,$it[$disc],2);
+ t('refund: an order being retried has both copies of its disc refunded and is still listed', !is_wp_error($rf) && 'processing'===wc_get_order($id)->get_status() && in_array($id,$listed(),true), is_wp_error($rf)?$rf->get_error_message():[wc_get_order($id)->get_status(),$listed()]);
+ delete_option('mock_kunaki_log'); do_action('kunaki_wc_retry_failed_orders');
+ t('refund: the retry cron sends nothing for it', !$log() && ''===$m($id,'_kunaki_submitted'), $log());
+ t('refund: and takes it off the Failures page, with a note', !in_array($id,$listed(),true) && ''===$m($id,'_kunaki_fulfillment_error') && false!==strpos($notes($id),'Every Kunaki disc on this order has been refunded'), [$listed(),$notes($id)]);
  break;
 case 'alerts2':
  t('deactivation cancels queued alerts', !as_get_scheduled_actions(['hook'=>'kunaki_wc_send_alert','status'=>'pending','per_page'=>-1],'ids'));

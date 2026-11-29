@@ -114,6 +114,7 @@ function esc_attr__( string $text, string $domain = 'default' ): string { return
 function esc_url( string $url ): string { return $url; }
 function esc_attr( string $text ): string { return $text; }
 function __( string $text, string $domain = 'default' ): string { return $text; }
+function _n( string $single, string $plural, int $number, string $domain = 'default' ): string { return 1 === $number ? $single : $plural; }
 function human_time_diff( int $from, int $to = 0 ): string { return ''; }
 /** @return string|false */
 function wp_date( string $format, ?int $timestamp = null, ?\DateTimeZone $timezone = null ) { return date( $format, $timestamp ?? time() ); }
@@ -232,6 +233,7 @@ class WC_Order {
 	public function add_order_note( string $note, bool $is_customer_note = false ): void {}
 	/** @return WC_Order_Item_Product[] */
 	public function get_items(): array { return []; }
+	public function get_qty_refunded_for_item( int $item_id, string $item_type = 'line_item' ): int { return 0; }
 	/** @return WC_Order_Item_Shipping[] */
 	public function get_shipping_methods(): array { return []; }
 	public function get_shipping_country(): string { return ''; }
@@ -255,6 +257,7 @@ class WC_Order_Item_Product {
 	public function get_product_id(): int { return 0; }
 	public function get_variation_id(): int { return 0; }
 	public function get_quantity(): int { return 0; }
+	public function get_id(): int { return 0; }
 }
 
 class WC_Order_Item_Shipping {
