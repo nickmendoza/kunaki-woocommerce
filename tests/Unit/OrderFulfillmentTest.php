@@ -966,7 +966,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		return array(
 			'three days off, failed before the deactivation' => array( 3 * DAY_IN_SECONDS, 4 * DAY_IN_SECONDS ),
 			'exactly a day off, handed over at deactivation' => array( DAY_IN_SECONDS, DAY_IN_SECONDS ),
-			'last failed in the second the plugin came back' => array( 3 * DAY_IN_SECONDS, 0 ),
+			'last failed a second before the plugin came back' => array( 3 * DAY_IN_SECONDS, 1 ),
 		);
 	}
 
@@ -1007,6 +1007,10 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			'off for 23 hours'                        => array( array( 'off' => $on - 23 * HOUR_IN_SECONDS, 'on' => $on ), $on - 3 * DAY_IN_SECONDS ),
 			// The plugin was active, and retrying, the whole time since.
 			'failed after the plugin came back'       => array( array( 'off' => $on - 3 * DAY_IN_SECONDS, 'on' => $on ), $on + HOUR_IN_SECONDS ),
+			// What the catch-up scan writes for a missed order it hands over, when
+			// the cron runs in the same second as the activation. Holding it then
+			// would undo the hand-over. Found by the real-install run.
+			'recorded in the second it came back'     => array( array( 'off' => $on - 3 * DAY_IN_SECONDS, 'on' => $on ), $on ),
 			'no record of when it last failed'        => array( array( 'off' => $on - 3 * DAY_IN_SECONDS, 'on' => $on ), null ),
 			'no inactive period was ever recorded'    => array( null, $on - 3 * DAY_IN_SECONDS ),
 		);
