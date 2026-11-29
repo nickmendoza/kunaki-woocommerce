@@ -132,7 +132,11 @@ def uninstall():
     pid=str(ids['disc'])
     wp('option','update','kunaki_wc_alert_email_address','ops@example.com')
     gap=lambda: wp('option','get','kunaki_wc_catch_up_last_gap','--format=json'); g=gap()
-    wp('plugin','deactivate','kunaki-woocommerce'); wp('plugin','uninstall','kunaki-woocommerce')
+    # The update checker: whether its check is scheduled, then whether what it stored is still there.
+    upd=lambda: wp('eval','echo (int)(false!==wp_next_scheduled("puc_cron_check_updates-kunaki-woocommerce")).(int)(false!==get_site_option("external_updates-kunaki-woocommerce"));')
+    u0=upd(); wp('plugin','deactivate','kunaki-woocommerce'); u1=upd(); wp('plugin','uninstall','kunaki-woocommerce'); u2=upd()
+    t('deactivation unschedules the update check',u0=='11' and u1=='01',(u0,u1))
+    t('uninstall removes what the update checker stored',u1=='01' and u2=='00',(u1,u2))
     t('default uninstall keeps the record of the last long break',g!='' and gap()==g,(g,gap()))
     t('uninstall removes alert settings',wp('option','get','kunaki_wc_alert_email_address')=='')
     t('default uninstall keeps order history',wp('eval',f'echo wc_get_order({oid})->get_meta("_kunaki_order_id");')=='KEEPME'); t('default uninstall keeps product link',wp('post','meta','get',pid,'_kunaki_product_id')=='PXSIMPLE01')
@@ -140,6 +144,9 @@ def uninstall():
     cp="mkdir -p wp-content/plugins/kunaki-woocommerce; cd /src && tar cf - --exclude=vendor --exclude=tests --exclude=.git --exclude=.claude --exclude=claude --exclude=claude.zip --exclude=.idea . | tar xf - -C /var/www/html/wp-content/plugins/kunaki-woocommerce"
     subprocess.run(['docker','exec','-i','kunakistaging-cli-1','sh','-c',cp]); wp('plugin','activate','kunaki-woocommerce')
     t('a quick delete and reinstall leaves that record as it was',g!='' and gap()==g,(g,gap()))
+    # This copy has no vendor folder, like a git clone or GitHub's "Source code" archive.
+    nolib=wp('eval','echo (int)in_array("kunaki-woocommerce/kunaki-woocommerce.php",(array)get_option("active_plugins"),true).(int)class_exists("Kunaki_Updater").(int)(false!==wp_next_scheduled("puc_cron_check_updates-kunaki-woocommerce"));')
+    t('a copy without the update library still activates, and checks for nothing',nolib=='110',nolib)
     t('after reinstall the order is still linked',wp('eval',f'echo wc_get_order({oid})->get_meta("_kunaki_order_id");')=='KEEPME')
     wp('option','update','kunaki_wc_delete_data_on_uninstall','yes'); wp('plugin','deactivate','kunaki-woocommerce'); wp('plugin','uninstall','kunaki-woocommerce')
     t('opt-in uninstall removes order data',wp('eval',f'echo "[".wc_get_order({oid})->get_meta("_kunaki_order_id")."]";')=='[]',wp('eval',f'echo "[".wc_get_order({oid})->get_meta("_kunaki_order_id")."]";')); t('opt-in uninstall removes product link',wp('post','meta','get',pid,'_kunaki_product_id')=='')
@@ -172,6 +179,7 @@ for mode in ['disable','enable']:
     scen('catchup2')
     print('--- refunds between payment and submission'); scen('refund')
 admin(); stampede()
+print('--- update notices from GitHub releases'); scen('updates')
 print('--- WP-CLI command on real install'); print(wp('kunaki','sync','--dry-run')[:300]); print(wp('kunaki','sync')[:300])
 print('--- plugin compat'); print(wp('eval','echo wp_json_encode(\\Automattic\\WooCommerce\\Utilities\\FeaturesUtil::get_compatible_plugins_for_feature("cart_checkout_blocks"));'))
 uninstall()

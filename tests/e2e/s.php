@@ -445,6 +445,29 @@ case 'refund':
  t('refund: the retry cron sends nothing for it', !$log() && ''===$m($id,'_kunaki_submitted'), $log());
  t('refund: and takes it off the Failures page, with a note', !in_array($id,$listed(),true) && ''===$m($id,'_kunaki_fulfillment_error') && false!==strpos($notes($id),'Every Kunaki disc on this order has been refunded'), [$listed(),$notes($id)]);
  break;
+case 'updates':
+ // Update notices from GitHub releases. kunaki-mock.php fakes GitHub: mock_github_release is the latest release it reports
+ // (none means GitHub can't be reached), and mock_github_log is every URL it was asked for.
+ $file='kunaki-woocommerce/kunaki-woocommerce.php'; $hook='puc_cron_check_updates-kunaki-woocommerce'; $zip='https://github.com/nickmendoza/kunaki-woocommerce/releases/download/v99.0.0/kunaki-woocommerce-v99.0.0.zip';
+ add_filter('puc_check_now-kunaki-woocommerce','__return_true'); // Left alone, the library asks GitHub at most every 12 hours.
+ $offer=function($release) use($file,$hook){ if(null===$release) delete_option('mock_github_release'); else update_option('mock_github_release',$release,false);
+  delete_option('mock_github_log'); do_action($hook); $u=get_site_transient('update_plugins'); return is_object($u)&&isset($u->response[$file])?$u->response[$file]:null; };
+ $asked=function($part){ foreach(get_option('mock_github_log',[]) as $url) if(false!==strpos($url,$part)) return true; return false; };
+ t('updates: the update checker is running, and its check is scheduled', class_exists('Kunaki_Updater') && false!==wp_next_scheduled($hook) && false!==has_action($hook), [class_exists('Kunaki_Updater'),wp_next_scheduled($hook),has_action($hook)]);
+ $o=$offer(['tag'=>'v99.0.0','zip'=>true]);
+ t('updates: a newer release with the ZIP is offered, with that ZIP as the download', $o && '99.0.0'===$o->new_version && $zip===$o->package, $o);
+ t('updates: GitHub was asked for the latest release', $asked('/releases/latest'), get_option('mock_github_log'));
+ $o=$offer(['tag'=>'v'.KUNAKI_WC_VERSION,'zip'=>true]);
+ t('updates: the installed version is not offered as an update', null===$o && $asked('/releases/latest'), [$o,get_option('mock_github_log')]);
+ // Left to its defaults the library would offer GitHub's "Source code" archive here, then the newest tag, then a branch.
+ // None has the vendor folder, so a store that took one would lose the update checker.
+ $o=$offer(['tag'=>'v99.0.0','zip'=>false]);
+ t('updates: a newer release without the ZIP is not offered', null===$o && $asked('/releases/latest'), [$o,get_option('mock_github_log')]);
+ t('updates: and no tag or branch is looked up in its place', !$asked('/tags') && !$asked('/branches') && !$asked('zipball'), get_option('mock_github_log'));
+ $o=$offer(null);
+ t('updates: nothing is offered while GitHub cannot be reached', null===$o && $asked('/releases/latest'), [$o,get_option('mock_github_log')]);
+ delete_option('mock_github_release'); delete_option('mock_github_log');
+ break;
 case 'alerts2':
  t('deactivation cancels queued alerts', !as_get_scheduled_actions(['hook'=>'kunaki_wc_send_alert','status'=>'pending','per_page'=>-1],'ids'));
  // Left flagged, the first outage after reactivation would send no alert.

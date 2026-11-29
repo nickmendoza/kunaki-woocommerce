@@ -23,3 +23,35 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 	}
 	return array( 'headers' => array(), 'body' => $r, 'response' => array( 'code' => 200, 'message' => 'OK' ), 'cookies' => array(), 'filename' => null );
 }, 10, 3 );
+
+// Fakes GitHub for the update checker, so the checks never use the network.
+// GitHub is unreachable unless mock_github_release holds the latest release to
+// report: array( 'tag' => 'v9.9.9', 'zip' => true ). 'zip' is whether the release
+// has the ZIP the release workflow attaches. Every URL asked for is kept in
+// mock_github_log.
+add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
+	$host = (string) wp_parse_url( $url, PHP_URL_HOST );
+	if ( 'github.com' !== $host && '.github.com' !== substr( $host, -11 ) && '.githubusercontent.com' !== substr( $host, -22 ) ) { return $pre; }
+	$log = get_option( 'mock_github_log', array() ); $log[] = $url; update_option( 'mock_github_log', $log, false );
+	$release = get_option( 'mock_github_release' );
+	if ( ! is_array( $release ) ) { return new WP_Error( 'http_request_failed', 'mock: GitHub unreachable' ); }
+	$reply = function ( $code, $data ) { return array( 'headers' => array(), 'body' => wp_json_encode( $data ), 'response' => array( 'code' => $code, 'message' => 200 === $code ? 'OK' : 'Not Found' ), 'cookies' => array(), 'filename' => null ); };
+	if ( '/repos/nickmendoza/kunaki-woocommerce/releases/latest' !== wp_parse_url( $url, PHP_URL_PATH ) ) { return $reply( 404, array( 'message' => 'Not Found' ) ); }
+	$tag  = (string) $release['tag'];
+	$repo = 'nickmendoza/kunaki-woocommerce';
+	$zip  = 'kunaki-woocommerce-' . $tag . '.zip';
+	return $reply( 200, array(
+		'tag_name'    => $tag,
+		'draft'       => false,
+		'prerelease'  => false,
+		'created_at'  => '2026-01-01T00:00:00Z',
+		'body'        => 'Mock release notes.',
+		'zipball_url' => "https://api.github.com/repos/$repo/zipball/$tag",
+		'assets'      => empty( $release['zip'] ) ? array() : array( array(
+			'name'                 => $zip,
+			'url'                  => "https://api.github.com/repos/$repo/releases/assets/1",
+			'browser_download_url' => "https://github.com/$repo/releases/download/$tag/$zip",
+			'download_count'       => 0,
+		) ),
+	) );
+}, 10, 3 );

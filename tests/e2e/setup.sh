@@ -5,6 +5,10 @@ wp plugin install woocommerce --version=11.2.2 --activate >/dev/null 2>&1
 mkdir -p wp-content/plugins/kunaki-woocommerce wp-content/mu-plugins
 cd /src && tar cf - --exclude=vendor --exclude=tests --exclude=.git --exclude=.claude --exclude=claude --exclude=claude.zip --exclude=.idea . | tar xf - -C /var/www/html/wp-content/plugins/kunaki-woocommerce
 cd /var/www/html
+# The update checker's library, as the release ZIP has it. The copy above leaves
+# vendor out because a checkout's vendor folder also holds the test tools.
+mkdir -p wp-content/plugins/kunaki-woocommerce/vendor
+cp -R /src/vendor/yahnis-elsts wp-content/plugins/kunaki-woocommerce/vendor/
 wp plugin activate kunaki-woocommerce >/dev/null
 wp rewrite structure '/%postname%/' >/dev/null
 wp option update woocommerce_default_country 'US:NY' >/dev/null
