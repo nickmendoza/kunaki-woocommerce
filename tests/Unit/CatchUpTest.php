@@ -137,6 +137,50 @@ class CatchUpTest extends KunakiTestCase {
 		$this->assertSame( array( 'off' => 1400, 'on' => 1500 ), $this->options[ Kunaki_Catch_Up::LAST_GAP_OPTION ] );
 	}
 
+	public function test_activation_after_a_short_break_records_no_gap() {
+		$off                                      = time() - HOUR_IN_SECONDS;
+		$this->options[ Kunaki_Catch_Up::OPTION ] = array( 'from' => $off, 'off' => $off );
+
+		Kunaki_Catch_Up::mark_activated();
+
+		$this->assertArrayNotHasKey( Kunaki_Catch_Up::LAST_GAP_OPTION, $this->options );
+		// The scan for orders paid in that hour is still left pending.
+		$this->assertSame( $off, $this->options[ Kunaki_Catch_Up::OPTION ]['from'] );
+		$this->assertArrayHasKey( 'to', $this->options[ Kunaki_Catch_Up::OPTION ] );
+	}
+
+	public function test_a_short_break_straight_after_a_long_one_keeps_the_long_one_on_record() {
+		// Off for three days, then back on.
+		$off                                      = time() - 3 * DAY_IN_SECONDS;
+		$this->options[ Kunaki_Catch_Up::OPTION ] = array( 'from' => $off, 'off' => $off );
+		Kunaki_Catch_Up::mark_activated();
+		$long = $this->options[ Kunaki_Catch_Up::LAST_GAP_OPTION ];
+		$this->assertSame( $off, $long['off'] );
+
+		// Off and on again before the retry cron has run, so the orders that
+		// waited those three days have not been held yet.
+		Kunaki_Catch_Up::mark_deactivated();
+		Kunaki_Catch_Up::mark_activated();
+
+		$this->assertSame( $long, $this->options[ Kunaki_Catch_Up::LAST_GAP_OPTION ] );
+		$this->assertSame( $long['on'], Kunaki_Catch_Up::long_gap_ended_at(), 'Those orders must still be held, not sent.' );
+		// The scan still covers the whole time since the first deactivation.
+		$this->assertSame( $off, $this->options[ Kunaki_Catch_Up::OPTION ]['from'] );
+	}
+
+	public function test_a_later_long_break_replaces_the_one_on_record() {
+		$this->options[ Kunaki_Catch_Up::LAST_GAP_OPTION ] = array( 'off' => 1000, 'on' => 1000 + 2 * DAY_IN_SECONDS );
+		$off                                               = time() - 5 * DAY_IN_SECONDS;
+		$this->options[ Kunaki_Catch_Up::OPTION ]          = array( 'from' => $off, 'off' => $off );
+		$before                                            = time();
+
+		Kunaki_Catch_Up::mark_activated();
+
+		$gap = $this->options[ Kunaki_Catch_Up::LAST_GAP_OPTION ];
+		$this->assertSame( $off, $gap['off'] );
+		$this->assertGreaterThanOrEqual( $before, $gap['on'] );
+	}
+
 	/**
 	 * @dataProvider last_gaps
 	 */

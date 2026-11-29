@@ -66,6 +66,9 @@ class UninstallTest extends KunakiTestCase {
 		$this->assertNotContains( '_kunaki_needs_shipping', $this->deleted_keys );
 		// Kept so a delete and reinstall still picks up orders paid in between.
 		$this->assertNotContains( 'kunaki_wc_catch_up', $deleted );
+		// And still holds the orders that waited through a day or more inactive.
+		// A quick delete and reinstall doesn't write this record again.
+		$this->assertNotContains( 'kunaki_wc_catch_up_last_gap', $deleted );
 	}
 
 	public function test_temporary_data_is_always_removed() {
@@ -85,6 +88,7 @@ class UninstallTest extends KunakiTestCase {
 		$this->assertContains( '_kunaki_chosen_shipping', $this->deleted_keys );
 		$this->assertContains( '_kunaki_needs_shipping', $this->deleted_keys );
 		$this->assertContains( 'kunaki_wc_catch_up', $deleted );
+		$this->assertContains( 'kunaki_wc_catch_up_last_gap', $deleted );
 	}
 
 	public function test_catch_up_notice_is_always_removed() {
@@ -92,8 +96,6 @@ class UninstallTest extends KunakiTestCase {
 		$deleted = $this->uninstall( 'no' );
 		$this->assertContains( 'kunaki_wc_catch_up_notice', $deleted );
 		$this->assertContains( 'kunaki_wc_catch_up_unreported', $deleted );
-		// Worked out again from the kept record when the plugin is next activated.
-		$this->assertContains( 'kunaki_wc_catch_up_last_gap', $deleted );
 	}
 
 	public function test_alert_settings_and_queued_alerts_are_always_removed() {
