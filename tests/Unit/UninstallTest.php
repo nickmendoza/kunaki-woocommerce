@@ -88,8 +88,10 @@ class UninstallTest extends KunakiTestCase {
 	}
 
 	public function test_catch_up_notice_is_always_removed() {
-		// A display flag, not order data.
-		$this->assertContains( 'kunaki_wc_catch_up_notice', $this->uninstall( 'no' ) );
+		// A display count and what is left to report from it, not order data.
+		$deleted = $this->uninstall( 'no' );
+		$this->assertContains( 'kunaki_wc_catch_up_notice', $deleted );
+		$this->assertContains( 'kunaki_wc_catch_up_unreported', $deleted );
 	}
 
 	public function test_alert_settings_and_queued_alerts_are_always_removed() {

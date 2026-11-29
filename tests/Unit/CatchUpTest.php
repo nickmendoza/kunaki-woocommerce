@@ -130,13 +130,23 @@ class CatchUpTest extends KunakiTestCase {
 
 	public function test_init_runs_the_scan_before_the_retry_cron_and_shows_the_notice() {
 		$catch_up = new Kunaki_Catch_Up();
-
-		Functions\expect( 'add_action' )->once()
-			->with( 'kunaki_wc_retry_failed_orders', array( $catch_up, 'run' ), 5 );
-		Functions\expect( 'add_action' )->once()
-			->with( 'admin_notices', array( $catch_up, 'render_notice' ) );
+		$hooked   = array();
+		Functions\when( 'add_action' )->alias( function ( ...$args ) use ( &$hooked ) {
+			$hooked[] = $args;
+			return true;
+		} );
 
 		$catch_up->init();
+
+		$this->assertSame(
+			array(
+				// Before retry_failed_orders() at priority 10, and after it.
+				array( 'kunaki_wc_retry_failed_orders', array( $catch_up, 'run' ), 5 ),
+				array( 'kunaki_wc_retry_failed_orders', array( $catch_up, 'report_held_orders' ), 15 ),
+				array( 'admin_notices', array( $catch_up, 'render_notice' ) ),
+			),
+			$hooked
+		);
 	}
 
 	/**
@@ -148,7 +158,7 @@ class CatchUpTest extends KunakiTestCase {
 		}
 		$before = $this->options;
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertSame( array(), $this->queries, 'No order query without a closed window.' );
 		$this->assertSame( $before, $this->options );
@@ -167,16 +177,21 @@ class CatchUpTest extends KunakiTestCase {
 		$to = time() - HOUR_IN_SECONDS;
 		$this->pending_window( $to - DAY_IN_SECONDS, $to );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertCount( 1, $this->queries );
 		$args = $this->queries[0];
 		$this->assertSame( 'processing', $args['status'] );
 		$this->assertSame( 'ids', $args['return'] );
 		$this->assertSame( -1, $args['limit'] );
-		// Up to five minutes after reactivation, to cover a checkout that was
-		// already running when the plugin was switched on.
-		$this->assertSame( ( $to - DAY_IN_SECONDS ) . '...' . ( $to + 5 * MINUTE_IN_SECONDS ), $args['date_paid'] );
+		// From five minutes before the deactivation, to cover an order paid by
+		// a request that queued its submission too late to be handed over. To
+		// five minutes after reactivation, to cover a checkout that was already
+		// running when the plugin was switched on.
+		$this->assertSame(
+			( $to - DAY_IN_SECONDS - 5 * MINUTE_IN_SECONDS ) . '...' . ( $to + 5 * MINUTE_IN_SECONDS ),
+			$args['date_paid']
+		);
 		// Order queries ignore meta_query on legacy storage, and the record check is done in PHP anyway.
 		$this->assertArrayNotHasKey( 'meta_query', $args );
 		$this->assertArrayNotHasKey( 'meta_key', $args );
@@ -187,7 +202,7 @@ class CatchUpTest extends KunakiTestCase {
 		$this->pending_window( $to - DAY_IN_SECONDS, $to );
 		$before = time();
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		list( , $until ) = explode( '...', $this->queries[0]['date_paid'] );
 		$this->assertGreaterThanOrEqual( $before, (int) $until );
@@ -198,7 +213,7 @@ class CatchUpTest extends KunakiTestCase {
 		$to = time() - 60;
 		$this->pending_window( $to - 60 * DAY_IN_SECONDS, $to );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		list( $from ) = explode( '...', $this->queries[0]['date_paid'] );
 		$this->assertSame( $to - 30 * DAY_IN_SECONDS, (int) $from );
@@ -211,7 +226,7 @@ class CatchUpTest extends KunakiTestCase {
 		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
 		Actions\expectDone( 'kunaki_wc_catch_up_orders_held' )->never();
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		// A retryable failure: the retry cron, which runs next on the same hook, sends it.
 		$this->assertStringContainsString( 'inactive', $this->meta[100][ Fulfillment::META_FULFILLMENT_ERROR ] );
@@ -237,7 +252,7 @@ class CatchUpTest extends KunakiTestCase {
 		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
 		Actions\expectDone( 'kunaki_wc_catch_up_orders_held' )->once()->with( 1 );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertSame( 'yes', $this->meta[100][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
 		$this->assertStringContainsString( 'more than a day', $this->meta[100][ Fulfillment::META_FULFILLMENT_LAST_ERROR ] );
@@ -261,7 +276,7 @@ class CatchUpTest extends KunakiTestCase {
 		// Two hours old at reactivation, 25 hours old now.
 		$this->add_order( 100, array( 'paid' => $to - 2 * HOUR_IN_SECONDS ) );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertSame( 'yes', $this->meta[100][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
 		$this->assertArrayNotHasKey( Fulfillment::META_FULFILLMENT_ERROR, $this->meta[100] );
@@ -275,7 +290,7 @@ class CatchUpTest extends KunakiTestCase {
 		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
 		Actions\expectDone( 'kunaki_wc_catch_up_orders_held' )->once()->with( 1 );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertSame( 'yes', $this->meta[100][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
 		$this->assertStringContainsString( 'cheapest', $this->meta[100][ Fulfillment::META_FULFILLMENT_LAST_ERROR ] );
@@ -295,7 +310,7 @@ class CatchUpTest extends KunakiTestCase {
 
 		Functions\expect( 'wp_remote_post' )->never();
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertArrayHasKey( Fulfillment::META_FULFILLMENT_ERROR, $this->meta[100] );
 		$this->assertSame( 'yes', $this->meta[101][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
@@ -309,7 +324,7 @@ class CatchUpTest extends KunakiTestCase {
 		$this->add_order( 101, array( 'paid' => time() - HOUR_IN_SECONDS ) );
 		$this->add_order( 102, array( 'paid' => time() - HOUR_IN_SECONDS, 'kunaki_shipping' => false ) );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertSame( 6, $this->options[ Kunaki_Catch_Up::NOTICE_OPTION ] );
 	}
@@ -327,7 +342,7 @@ class CatchUpTest extends KunakiTestCase {
 		// Three held. Order 101 is recent and is sent automatically.
 		Actions\expectDone( 'kunaki_wc_catch_up_orders_held' )->once()->with( 3 );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertSame( 3, $this->options[ Kunaki_Catch_Up::NOTICE_OPTION ] );
 	}
@@ -342,7 +357,7 @@ class CatchUpTest extends KunakiTestCase {
 				throw new \RuntimeException( 'listener blew up' );
 			} );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		// Left pending, the scan would run again on every tick.
 		$this->assertArrayNotHasKey( Kunaki_Catch_Up::OPTION, $this->options );
@@ -358,7 +373,7 @@ class CatchUpTest extends KunakiTestCase {
 		$this->add_order( 102, array( 'paid' => time() - 2 * DAY_IN_SECONDS ) );
 
 		$catch_up = new Kunaki_Catch_Up();
-		$catch_up->run();
+		$this->tick( $catch_up );
 
 		// One bad order doesn't stop the rest.
 		$this->assertSame( 'yes', $this->meta[100][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
@@ -376,7 +391,7 @@ class CatchUpTest extends KunakiTestCase {
 
 		// The error was temporary. The order can be read on the next tick.
 		$this->add_order( 101, array( 'paid' => time() - 2 * DAY_IN_SECONDS ), false );
-		$catch_up->run();
+		$this->tick( $catch_up );
 
 		$this->assertSame( 'yes', $this->meta[101][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
 		// Order 102 was handled on the first tick and is not counted twice.
@@ -393,11 +408,11 @@ class CatchUpTest extends KunakiTestCase {
 
 		$catch_up = new Kunaki_Catch_Up();
 		for ( $tick = 1; $tick < Kunaki_Catch_Up::MAX_TRIES; $tick++ ) {
-			$catch_up->run();
+			$this->tick( $catch_up );
 			$this->assertSame( $tick, $this->options[ Kunaki_Catch_Up::OPTION ]['tries'], "Still pending after tick $tick." );
 		}
 
-		$catch_up->run();
+		$this->tick( $catch_up );
 
 		// One order that can never be read must not keep the scan going for ever.
 		$this->assertArrayNotHasKey( Kunaki_Catch_Up::OPTION, $this->options );
@@ -409,17 +424,212 @@ class CatchUpTest extends KunakiTestCase {
 		$this->assertSame( 1, $this->options[ Kunaki_Catch_Up::NOTICE_OPTION ] );
 	}
 
+	public function test_an_order_woocommerce_cannot_load_is_tried_again_on_the_next_tick() {
+		$this->pending_window();
+		$to = $this->options[ Kunaki_Catch_Up::OPTION ]['to'];
+		// wc_get_order() returns false for an ID the paid-date query has just
+		// returned. WooCommerce does that when it catches an error of its own
+		// while loading the order, so nothing is thrown at the scan.
+		$this->query_ids[] = 100;
+		$this->add_order( 101, array( 'paid' => time() - 2 * DAY_IN_SECONDS ) );
+
+		$catch_up = new Kunaki_Catch_Up();
+		$this->tick( $catch_up );
+
+		// Not finished: it may be an order that was missed.
+		$state = $this->options[ Kunaki_Catch_Up::OPTION ];
+		$this->assertSame( 99, $state['cursor'] );
+		$this->assertSame( 1, $state['tries'] );
+		// Going back does not start a new pass.
+		$this->assertSame( $to + 5 * MINUTE_IN_SECONDS, $state['reach'] );
+		$this->assertStringContainsString( 'could not load the order', implode( "\n", $this->logs ) );
+		// The order behind it is still handled.
+		$this->assertSame( 'yes', $this->meta[101][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
+
+		// It loads on the next tick.
+		$this->add_order( 100, array( 'paid' => time() - 2 * DAY_IN_SECONDS ), false );
+		$this->tick( $catch_up );
+
+		$this->assertSame( 'yes', $this->meta[100][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
+		$this->assertArrayNotHasKey( Kunaki_Catch_Up::OPTION, $this->options );
+	}
+
+	public function test_an_order_woocommerce_never_loads_is_given_up_on_and_named() {
+		$this->pending_window();
+		$this->query_ids[] = 100;
+
+		$catch_up = new Kunaki_Catch_Up();
+		for ( $tick = 1; $tick <= Kunaki_Catch_Up::MAX_TRIES; $tick++ ) {
+			$this->tick( $catch_up );
+		}
+
+		$this->assertArrayNotHasKey( Kunaki_Catch_Up::OPTION, $this->options );
+		$logs = implode( "\n", $this->logs );
+		$this->assertStringContainsString( 'gave up on orders it could not check', $logs );
+		$this->assertStringContainsString( '"order_ids":[100]', $logs );
+	}
+
+	// --- A second look, for orders paid just after reactivation ---
+
+	public function test_a_pass_that_began_soon_after_reactivation_is_followed_by_another() {
+		// Reactivated a minute ago. A request that began before that never
+		// loaded the plugin, and can still pay an order.
+		$to = time() - 60;
+		$this->pending_window( $to - DAY_IN_SECONDS, $to );
+		$this->add_order( 100, array( 'paid' => time() - HOUR_IN_SECONDS, 'kunaki_shipping' => false ) );
+		$before = time();
+
+		$this->tick();
+
+		// What it found is handled straight away.
+		$this->assertSame( 'yes', $this->meta[100][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
+
+		// But the scan is not finished. It goes round again from the first ID,
+		// for what has been paid since this pass began.
+		$state = $this->options[ Kunaki_Catch_Up::OPTION ];
+		$this->assertSame( 0, $state['cursor'] );
+		$this->assertGreaterThanOrEqual( $before, $state['floor'] );
+		$this->assertLessThanOrEqual( time(), $state['floor'] );
+		$this->assertArrayNotHasKey( 'reach', $state );
+		$this->assertSame( 1, $state['held'] );
+		$this->assertStringNotContainsString( 'Catch-up scan finished', implode( "\n", $this->logs ) );
+	}
+
+	public function test_the_second_pass_finds_an_order_with_a_lower_id_paid_since_the_first() {
+		$to = time() - 60;
+		$this->pending_window( $to - DAY_IN_SECONDS, $to );
+		$this->add_order( 100, array( 'paid' => time() - HOUR_IN_SECONDS, 'kunaki_shipping' => false ) );
+
+		$catch_up = new Kunaki_Catch_Up();
+		$this->tick( $catch_up );
+		$floor = $this->options[ Kunaki_Catch_Up::OPTION ]['floor'];
+
+		// Ten minutes on. An order created before the others (a checkout draft,
+		// or one paid from a pay-for-order link) was paid in the meantime by a
+		// request that began before reactivation.
+		$this->ten_minutes_later();
+		$this->add_order( 90, array( 'paid' => time() - 9 * MINUTE_IN_SECONDS, 'kunaki_shipping' => false ) );
+		$this->tick( $catch_up );
+
+		$this->assertSame( 'yes', $this->meta[90][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
+
+		// It asked only for what was paid from the start of the first pass to
+		// the end of the five minutes, not for the whole window again.
+		$this->assertCount( 2, $this->queries );
+		$this->assertSame(
+			( $floor - 10 * MINUTE_IN_SECONDS ) . '...' . ( $to - 10 * MINUTE_IN_SECONDS + 5 * MINUTE_IN_SECONDS ),
+			$this->queries[1]['date_paid']
+		);
+
+		// Order 100 was held once, and now the scan is finished.
+		$this->assertSame( 2, $this->options[ Kunaki_Catch_Up::NOTICE_OPTION ] );
+		$this->assertArrayNotHasKey( Kunaki_Catch_Up::OPTION, $this->options );
+		$logs = implode( "\n", $this->logs );
+		$this->assertStringContainsString( 'Catch-up scan finished', $logs );
+		$this->assertStringContainsString( '"held":2', $logs );
+	}
+
+	public function test_a_pass_that_began_too_soon_is_followed_by_another_however_late_it_ends() {
+		// A long window. Its pass began a minute after reactivation, and the
+		// last batch only runs now, an hour later.
+		$to = time() - HOUR_IN_SECONDS;
+		$this->pending_window( $to - DAY_IN_SECONDS, $to );
+		$this->options[ Kunaki_Catch_Up::OPTION ]['cursor'] = 50;
+		$this->options[ Kunaki_Catch_Up::OPTION ]['reach']  = $to + 60;
+		$this->add_order( 100, array( 'paid' => time() - 2 * HOUR_IN_SECONDS, 'kunaki_shipping' => false ) );
+
+		$this->tick();
+
+		// This batch could see to the end of the five minutes, but only for IDs
+		// above 50. Lower ones paid after the pass began were never looked at.
+		$state = $this->options[ Kunaki_Catch_Up::OPTION ];
+		$this->assertSame( 0, $state['cursor'] );
+		$this->assertSame( $to + 60, $state['floor'] );
+		$this->assertArrayNotHasKey( 'reach', $state );
+	}
+
+	public function test_a_pass_with_no_record_of_when_it_began_is_run_again_in_full() {
+		$to = time() - HOUR_IN_SECONDS;
+		$this->pending_window( $to - DAY_IN_SECONDS, $to );
+		$this->options[ Kunaki_Catch_Up::OPTION ]['cursor'] = 50;
+
+		$this->tick();
+
+		$state = $this->options[ Kunaki_Catch_Up::OPTION ];
+		$this->assertSame( 0, $state['cursor'] );
+		// From the start of the window, not from the beginning of time.
+		$this->assertSame( $to - DAY_IN_SECONDS - 5 * MINUTE_IN_SECONDS, $state['floor'] );
+	}
+
+	// --- Reporting held orders ---
+
+	public function test_orders_held_by_a_run_that_never_reached_the_report_are_reported_on_the_next_tick() {
+		$this->pending_window();
+		$this->add_order( 100, array( 'paid' => time() - 2 * DAY_IN_SECONDS ) );
+		$this->add_order( 101, array( 'paid' => time() - 3 * DAY_IN_SECONDS ) );
+
+		// The request ends after the scan and before the report: the retry run
+		// between them timed out, say.
+		$catch_up = new Kunaki_Catch_Up();
+		$catch_up->run();
+		$this->assertSame( 2, $this->options[ Kunaki_Catch_Up::UNREPORTED_OPTION ] );
+
+		// The next tick holds nothing new, and still reports them.
+		Actions\expectDone( 'kunaki_wc_catch_up_orders_held' )->once()->with( 2 );
+		$this->tick( $catch_up );
+
+		$this->assertArrayNotHasKey( Kunaki_Catch_Up::UNREPORTED_OPTION, $this->options );
+		$this->assertSame( 2, $this->options[ Kunaki_Catch_Up::NOTICE_OPTION ] );
+	}
+
+	public function test_the_count_is_cleared_before_listeners_are_told() {
+		$this->options[ Kunaki_Catch_Up::UNREPORTED_OPTION ] = 3;
+		$test         = $this;
+		$still_stored = null;
+		Actions\expectDone( 'kunaki_wc_catch_up_orders_held' )
+			->once()->with( 3 )
+			->whenHappen( function () use ( $test, &$still_stored ) {
+				$still_stored = array_key_exists( Kunaki_Catch_Up::UNREPORTED_OPTION, $test->options );
+			} );
+
+		( new Kunaki_Catch_Up() )->report_held_orders();
+
+		// A listener that ends the request would otherwise be called again on
+		// every tick, and stop the retry cron each time.
+		$this->assertFalse( $still_stored );
+	}
+
+	public function test_nothing_is_reported_when_nothing_is_owed() {
+		Actions\expectDone( 'kunaki_wc_catch_up_orders_held' )->never();
+
+		( new Kunaki_Catch_Up() )->report_held_orders();
+
+		$this->assertSame( array(), $this->options );
+	}
+
+	public function test_deactivation_leaves_unseen_held_orders_to_be_reported_again() {
+		// Three held orders nobody has looked at. Deactivation cancels the
+		// queued alert about them, whether or not it had gone out.
+		$this->options[ Kunaki_Catch_Up::NOTICE_OPTION ] = 3;
+
+		Kunaki_Catch_Up::mark_deactivated();
+
+		$this->assertSame( 3, $this->options[ Kunaki_Catch_Up::UNREPORTED_OPTION ] );
+	}
+
+	public function test_deactivation_with_no_held_orders_leaves_nothing_to_report() {
+		Kunaki_Catch_Up::mark_deactivated();
+
+		$this->assertArrayNotHasKey( Kunaki_Catch_Up::UNREPORTED_OPTION, $this->options );
+	}
+
 	/**
 	 * @dataProvider orders_to_leave_alone
 	 */
 	public function test_orders_that_were_not_missed_are_left_alone( array $setup ) {
 		$this->pending_window();
 		$setup += array( 'paid' => time() - HOUR_IN_SECONDS );
-		if ( ! empty( $setup['missing'] ) ) {
-			$this->query_ids[] = 100;
-		} else {
-			$this->add_order( 100, $setup );
-		}
+		$this->add_order( 100, $setup );
 		if ( ! empty( $setup['row'] ) ) {
 			$this->rows[ $setup['row'] ] = 'x';
 		}
@@ -430,7 +640,7 @@ class CatchUpTest extends KunakiTestCase {
 
 		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertSame( $before, $this->meta[100] ?? array(), 'No meta may be written.' );
 		$this->assertArrayNotHasKey( Kunaki_Catch_Up::NOTICE_OPTION, $this->options );
@@ -441,7 +651,6 @@ class CatchUpTest extends KunakiTestCase {
 
 	public function orders_to_leave_alone() {
 		$cases = array(
-			'order not found'          => array( array( 'missing' => true ) ),
 			'no longer processing'     => array( array( 'status' => 'completed' ) ),
 			'no Kunaki items'          => array( array( 'kunaki_id' => '' ) ),
 			'no paid date'             => array( array( 'paid' => null ) ),
@@ -467,20 +676,23 @@ class CatchUpTest extends KunakiTestCase {
 
 	public function test_a_long_window_is_scanned_one_batch_per_run() {
 		$this->pending_window();
-		// One more order than a batch holds. Only the last one exists, so the
-		// first run checks a full batch without handing anything over.
+		// One more order than a batch holds.
 		$last = Kunaki_Catch_Up::BATCH_SIZE + 1;
 		$this->query_ids = range( $last, 1 ); // Returned out of order on purpose.
-		// The first and the last order exist; the ones between were deleted.
+		// The first two and the last were missed. The ones between have no
+		// discs, so the first run checks a full batch and hands over two.
 		$this->add_order( 1, array( 'paid' => time() - HOUR_IN_SECONDS ), false );
 		$this->add_order( 2, array( 'paid' => time() - 2 * DAY_IN_SECONDS ), false );
+		for ( $id = 3; $id < $last; $id++ ) {
+			$this->add_order( $id, array( 'kunaki_id' => '' ), false );
+		}
 		$this->add_order( $last, array( 'paid' => time() - 2 * DAY_IN_SECONDS ), false );
 
 		// Each run reports what it held: one order in the first, one in the second.
 		Actions\expectDone( 'kunaki_wc_catch_up_orders_held' )->twice()->with( 1 );
 
 		$catch_up = new Kunaki_Catch_Up();
-		$catch_up->run();
+		$this->tick( $catch_up );
 
 		// Oldest first, so the newest order has not been reached yet.
 		$this->assertArrayHasKey( Fulfillment::META_FULFILLMENT_ERROR, $this->meta[1] );
@@ -493,9 +705,12 @@ class CatchUpTest extends KunakiTestCase {
 		$this->assertSame( 1, $state['sent'] );
 		$this->assertSame( 1, $state['held'] );
 		$this->assertSame( 0, $state['tries'] );
+		// How far the pass could see when it began is kept for its later batches.
+		$this->assertSame( $state['to'] + 5 * MINUTE_IN_SECONDS, $state['reach'] );
+		$this->assertArrayNotHasKey( 'floor', $state );
 		$this->assertArrayNotHasKey( Kunaki_Catch_Up::LOCK, $this->rows );
 
-		$catch_up->run();
+		$this->tick( $catch_up );
 
 		$this->assertSame( 'yes', $this->meta[ $last ][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
 		$this->assertArrayNotHasKey( Kunaki_Catch_Up::OPTION, $this->options );
@@ -525,7 +740,7 @@ class CatchUpTest extends KunakiTestCase {
 		// The order in hand is held whatever happened to the window, so it is still reported.
 		Actions\expectDone( 'kunaki_wc_catch_up_orders_held' )->once()->with( 1 );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		// The order in hand is still recorded.
 		$this->assertSame( 'yes', $this->meta[100][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
@@ -557,7 +772,7 @@ class CatchUpTest extends KunakiTestCase {
 		$this->add_order( 100, array( 'paid' => time() - 2 * DAY_IN_SECONDS ) );
 		$this->rows[ Kunaki_Catch_Up::LOCK ] = (string) ( time() + 200 );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertSame( array(), $this->queries );
 		$this->assertSame( array(), $this->meta[100] );
@@ -576,7 +791,7 @@ class CatchUpTest extends KunakiTestCase {
 			return true;
 		} );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertSame( array(), $this->queries, 'Nothing is scanned from a stale copy of the window.' );
 		$this->assertSame( array(), $this->meta[100] );
@@ -589,7 +804,7 @@ class CatchUpTest extends KunakiTestCase {
 		// Left behind by a run that died.
 		$this->rows[ Kunaki_Catch_Up::LOCK ] = (string) ( time() - 10 );
 
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertSame( 'yes', $this->meta[100][ Fulfillment::META_FULFILLMENT_EXHAUSTED ] );
 		$this->assertArrayNotHasKey( Kunaki_Catch_Up::LOCK, $this->rows );
@@ -603,7 +818,7 @@ class CatchUpTest extends KunakiTestCase {
 		$state = $this->options[ Kunaki_Catch_Up::OPTION ];
 
 		// retry_failed_orders() runs next on the same hook: nothing may escape.
-		( new Kunaki_Catch_Up() )->run();
+		$this->tick();
 
 		$this->assertStringContainsString( 'database has gone away', implode( "\n", $this->logs ) );
 		$this->assertArrayNotHasKey( Kunaki_Catch_Up::LOCK, $this->rows, 'The lock is released.' );
@@ -618,12 +833,12 @@ class CatchUpTest extends KunakiTestCase {
 		Actions\expectDone( 'kunaki_wc_catch_up_orders_held' )->once()->with( 1 );
 
 		$catch_up = new Kunaki_Catch_Up();
-		$catch_up->run();
+		$this->tick( $catch_up );
 		$after_first = $this->meta[100];
 
 		// Replay the same window, as an interrupted scan would.
 		$this->pending_window();
-		$catch_up->run();
+		$this->tick( $catch_up );
 
 		$this->assertSame( $after_first, $this->meta[100] );
 		$this->assertSame( 1, $this->options[ Kunaki_Catch_Up::NOTICE_OPTION ] );
@@ -675,20 +890,47 @@ class CatchUpTest extends KunakiTestCase {
 	}
 
 	public function test_clearing_the_notice_removes_the_count() {
-		$this->options[ Kunaki_Catch_Up::NOTICE_OPTION ] = 3;
+		$this->options[ Kunaki_Catch_Up::NOTICE_OPTION ]     = 3;
+		$this->options[ Kunaki_Catch_Up::UNREPORTED_OPTION ] = 2;
 
 		Kunaki_Catch_Up::clear_notice();
 
 		$this->assertArrayNotHasKey( Kunaki_Catch_Up::NOTICE_OPTION, $this->options );
+		// Someone has seen them, so there is nothing left to report either.
+		$this->assertArrayNotHasKey( Kunaki_Catch_Up::UNREPORTED_OPTION, $this->options );
 	}
 
 	// --- Helpers ---
 
 	/**
-	 * Leave a scan pending, as the activation hook does.
+	 * One retry cron tick, as far as this class is concerned: the scan at
+	 * priority 5, then the report at priority 15.
+	 */
+	private function tick( $catch_up = null ) {
+		$catch_up = $catch_up ? $catch_up : new Kunaki_Catch_Up();
+		$catch_up->run();
+		$catch_up->report_held_orders();
+	}
+
+	/**
+	 * Move the stored window ten minutes into the past, which is what ten
+	 * minutes going by looks like to the scan.
+	 */
+	private function ten_minutes_later() {
+		foreach ( array( 'from', 'to', 'floor', 'reach' ) as $key ) {
+			if ( isset( $this->options[ Kunaki_Catch_Up::OPTION ][ $key ] ) ) {
+				$this->options[ Kunaki_Catch_Up::OPTION ][ $key ] -= 10 * MINUTE_IN_SECONDS;
+			}
+		}
+	}
+
+	/**
+	 * Leave a scan pending, as the activation hook does. By default the plugin
+	 * was reactivated ten minutes ago, so nothing can still be paid by a
+	 * request that began before that and one pass finishes the scan.
 	 */
 	private function pending_window( $from = null, $to = null ) {
-		$to   = null === $to ? time() - 60 : $to;
+		$to   = null === $to ? time() - 10 * MINUTE_IN_SECONDS : $to;
 		$from = null === $from ? $to - 7 * DAY_IN_SECONDS : $from;
 
 		$this->options[ Kunaki_Catch_Up::OPTION ] = array(

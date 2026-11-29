@@ -184,7 +184,7 @@ When the Kunaki API returns an error or the HTTP request fails, the plugin recor
 
 ### Catching Up After Deactivation
 
-While the plugin is inactive nothing listens for an order reaching Processing, so an order paid in that time is never queued and leaves no trace. The plugin records when it is deactivated and when it is activated again. The next retry cron run, about a minute after activation, scans the Processing orders paid in between, looking back at most 30 days. An order is picked up only if it contains a Kunaki product and has no Kunaki record at all: no order meta, no durable marker, no lock and no queued submission.
+While the plugin is inactive nothing listens for an order reaching Processing, so an order paid in that time is never queued and leaves no trace. The plugin records when it is deactivated and when it is activated again. The next retry cron run, about a minute after activation, scans the Processing orders paid in between, looking back at most 30 days. The scan reaches five minutes either side of the gap: back, for an order paid just as the plugin went inactive whose submission was queued too late to be handed over, and forward, for a checkout that was already under way at reactivation. A second, much smaller pass on a later cron run covers what was paid in those five minutes after the first pass began, and the scan is finished after that. An order is picked up only if it contains a Kunaki product and has no Kunaki record at all: no order meta, no durable marker, no lock and no queued submission.
 
 | The order found | What happens |
 |---|---|
@@ -192,7 +192,7 @@ While the plugin is inactive nothing listens for an order reaching Processing, s
 | Has a Kunaki shipping choice and was paid 24 hours ago or more | Held under "Action needed" until you click Retry, in case you already fulfilled it by hand |
 | Has no Kunaki shipping choice (placed while the plugin was inactive) | Always held. Retry sends it with the cheapest Kunaki option for its address (see [Automatic Retry](#automatic-retry)) |
 
-When orders are held, a notice in wp-admin says how many and links to the Failures page. With alerts on, you also get one alert for the orders a scan run holds, however many there are. It gives the same count and the same link.
+When orders are held, a notice in wp-admin says how many and links to the Failures page. With alerts on, you also get one alert for the orders a cron run holds, however many there are. It gives the same count and the same link. The alert is owed until it has been raised: if the cron run dies before it gets that far, the next run raises it, and if the plugin is deactivated before it goes out, it is raised again after reactivation for any held orders nobody has looked at.
 
 The scan never calls Kunaki. It writes the same failure record as any other unsent order, so submission still goes through `handle_order_processing` with its lock and duplicate checks, and running the scan twice changes nothing.
 
@@ -203,7 +203,8 @@ Limits:
 - A customer who paid another shipping method for faster delivery gets Kunaki's cheapest option when you click Retry. To send it another way, place that order with Kunaki yourself. Kunaki bills its own shipping price whatever the customer paid.
 - Moving a held order out of Processing and back sends it if it has a Kunaki shipping choice, as it would any other unsent order.
 - An order handed over for automatic sending waits like any other if Kunaki is unreachable or the password can't be read, and is sent when that clears.
-- An order the scan can't read is tried again on the next two cron runs. If it still can't be read it is skipped, with an error in the log that names it.
+- An order the scan can't read is tried again on the next two cron runs. If it still can't be read it is skipped, with an error in the log that names it. That includes an order WooCommerce itself fails to load.
+- A request that began before reactivation and pays an order more than five minutes after it is not covered.
 - The Failures page lists the newest 50 orders. After a long break with more held orders than that, older ones appear as those are cleared. The dashboard widget's count is complete.
 
 ### API Circuit Breaker
@@ -233,7 +234,7 @@ Each order alert names the order, says what went wrong, and links to it. Alerts 
 
 An unstable API doesn't flood you. There is one outage alert per outage, however often the circuit trips and re-trips. The recovery alert waits 15 minutes and is only sent if the API is still up then. If an outage lasts more than a day, you get a reminder. If an outage alert can't be delivered, it's sent again at the next failed check. If an order or password alert can't be delivered, it's sent again an hour later, up to three times. An alert that is still queued when someone deals with the problem isn't sent: the order was retried, cancelled or refunded, or the password was saved again.
 
-For other integrations, the plugin fires public actions after each change is saved: `kunaki_wc_order_needs_attention( $order_id, $reason, $message )`, where `$reason` is `retries_exhausted`, `permanent_failure` or `declined`, plus `kunaki_wc_circuit_breaker_opened`, `kunaki_wc_circuit_breaker_closed`, `kunaki_wc_password_decrypt_failed` and `kunaki_wc_catch_up_orders_held( $count )`. The last fires once for each catch-up scan run that held orders; an order held that way doesn't fire `kunaki_wc_order_needs_attention`. An exception thrown by a listener is caught and logged, so it can't interrupt fulfillment.
+For other integrations, the plugin fires public actions after each change is saved: `kunaki_wc_order_needs_attention( $order_id, $reason, $message )`, where `$reason` is `retries_exhausted`, `permanent_failure` or `declined`, plus `kunaki_wc_circuit_breaker_opened`, `kunaki_wc_circuit_breaker_closed`, `kunaki_wc_password_decrypt_failed` and `kunaki_wc_catch_up_orders_held( $count )`. The last fires at the end of a retry cron run when orders have been held that it hasn't reported yet, with that number as `$count`; an order held that way doesn't fire `kunaki_wc_order_needs_attention`. An exception thrown by a listener is caught and logged, so it can't interrupt fulfillment.
 
 ### Email Duplication Prevention
 
@@ -274,7 +275,7 @@ This isolation strategy means tests execute in seconds, run in CI without infras
 | Product Meta | 10-character alphanumeric validation, capability checks, admin column rendering, safe handling of absent POST fields |
 | Logger | Debug gating based on settings, log level routing, structured JSON context, invalid UTF-8 fallback |
 | Retry Queue | AJAX handler permission and input validation, `prepare_for_retry` guard clauses, admin page hook registration, choosing the cheapest Kunaki shipping at Retry for an order that has none, and leaving the order untouched when that lookup fails |
-| Catch-Up Scan | Recording the inactive window, the paid-date query and its 30-day cap, the 24-hour rule measured when the scan runs, holding orders with no Kunaki shipping choice, every reason an order is left alone, batching, the lock, a window that changes mid-scan, the admin notice, one report per run for the orders it holds, and that the activation and deactivation hooks record the window |
+| Catch-Up Scan | Recording the inactive window, the paid-date query with its 30-day cap and its five minutes either side, the second pass after reactivation, the 24-hour rule measured when the scan runs, holding orders with no Kunaki shipping choice, every reason an order is left alone, an order WooCommerce can't load, batching, the lock, a window that changes mid-scan, the admin notice, one report per cron run for the orders it holds (also when the run that held them never got to report), and that the activation and deactivation hooks record the window |
 | Alerts | Master and channel switches, background queueing, one alert per outage however the API flaps, delayed recovery alert, resending an order or password alert that wasn't delivered, dropping an alert for an order that was cancelled or refunded, the unreadable-password alert, one alert for all the orders a catch-up scan holds, the message for each order case, error text capping, admin email fallback, Slack URL allowlist, and that each event only fires after its change is saved |
 | Circuit Breaker | State transitions (closed/open/half_open), threshold and cooldown configuration, error classification (infrastructure vs. business logic), probe recovery, admin state reporting |
 | CLI Command | Dry-run listing, limit enforcement, sync dispatch, empty-queue handling |

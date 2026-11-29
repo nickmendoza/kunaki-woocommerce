@@ -81,13 +81,17 @@ class WooCommerceBootstrapTest extends KunakiTestCase {
 		Kunaki_WooCommerce::instance();
 
 		// The scan and the retry run share a cron hook. The scan has to come
-		// first, so an order it hands over is sent in the same run.
-		$scan  = null;
-		$retry = null;
+		// first, so an order it hands over is sent in the same run. The report
+		// of held orders comes last, so it covers everything the tick held.
+		$scan   = null;
+		$retry  = null;
+		$report = null;
 		foreach ( $actions['kunaki_wc_retry_failed_orders'] as list( $callback, $priority ) ) {
-			if ( $callback[0] instanceof \Kunaki_Catch_Up ) {
+			if ( $callback[0] instanceof \Kunaki_Catch_Up && 'run' === $callback[1] ) {
 				$scan = $priority;
-				$this->assertSame( 'run', $callback[1] );
+			}
+			if ( $callback[0] instanceof \Kunaki_Catch_Up && 'report_held_orders' === $callback[1] ) {
+				$report = $priority;
 			}
 			if ( $callback[0] instanceof \Kunaki_Order_Fulfillment ) {
 				$retry = $priority;
@@ -95,7 +99,7 @@ class WooCommerceBootstrapTest extends KunakiTestCase {
 		}
 		$this->assertSame( 5, $scan );
 		$this->assertSame( 10, $retry );
-		$this->assertLessThan( $retry, $scan );
+		$this->assertSame( 15, $report );
 	}
 
 	public function test_wires_up_alerts() {

@@ -19,6 +19,13 @@ class Kunaki_Catch_Up {
 	/** How many orders the scan has held since the Failures page was last opened. */
 	const NOTICE_OPTION = 'kunaki_wc_catch_up_notice';
 
+	/**
+	 * How many held orders listeners have not been told about yet. Kept apart
+	 * from the notice count so a run that dies after holding orders still
+	 * reports them on the next tick.
+	 */
+	const UNREPORTED_OPTION = 'kunaki_wc_catch_up_unreported';
+
 	/** Uninstall removes every option starting with _kunaki_lock_. */
 	const LOCK = '_kunaki_lock_catch_up';
 
@@ -32,10 +39,19 @@ class Kunaki_Catch_Up {
 	 * The furthest past reactivation the scan looks. WordPress runs the
 	 * activation hook before it saves the plugin as active, so a checkout
 	 * already under way can be paid moments later by a request that never
-	 * loaded the plugin. The scan never looks past the moment it runs, which is
-	 * normally about a minute after reactivation, so that is the usual reach.
+	 * loaded the plugin. The scan never looks past the moment it runs, so it
+	 * is not finished until a pass has started after this much time.
 	 */
 	const ACTIVATION_GRACE = 5 * MINUTE_IN_SECONDS;
+
+	/**
+	 * How far before the deactivation the scan looks. A request that was
+	 * already running can set an order's paid date just before the plugin goes
+	 * inactive and queue its submission just after the queued ones were handed
+	 * over, which leaves the order with no record and a paid date outside the
+	 * gap. Anything in this margin that does have a record is skipped.
+	 */
+	const DEACTIVATION_GRACE = 5 * MINUTE_IN_SECONDS;
 
 	/** Orders checked per cron tick. */
 	const BATCH_SIZE = 200;
@@ -47,13 +63,15 @@ class Kunaki_Catch_Up {
 		// Before retry_failed_orders() (priority 10), so orders handed over for
 		// automatic sending go out in the same cron run.
 		add_action( 'kunaki_wc_retry_failed_orders', array( $this, 'run' ), 5 );
+		// Last on the hook, so one report covers everything this tick held.
+		add_action( 'kunaki_wc_retry_failed_orders', array( $this, 'report_held_orders' ), 15 );
 		add_action( 'admin_notices', array( $this, 'render_notice' ) );
 	}
 
 	/**
 	 * Deactivation hook: remember when the plugin went inactive.
 	 *
-	 * Only touches one option. WooCommerce, Action Scheduler and the plugin's
+	 * Only touches options. WooCommerce, Action Scheduler and the plugin's
 	 * other classes may not be loaded when this runs.
 	 */
 	public static function mark_deactivated() {
@@ -65,6 +83,14 @@ class Kunaki_Catch_Up {
 		$from = is_array( $state ) && ! empty( $state['from'] ) ? (int) $state['from'] : time();
 
 		update_option( self::OPTION, array( 'from' => $from ), false );
+
+		// Deactivation cancels every queued alert, whether or not it had been
+		// sent. Held orders nobody has looked at are reported again on the
+		// first retry cron run after reactivation.
+		$unseen = (int) get_option( self::NOTICE_OPTION, 0 );
+		if ( $unseen > 0 ) {
+			update_option( self::UNREPORTED_OPTION, $unseen, false );
+		}
 	}
 
 	/**
@@ -143,16 +169,26 @@ class Kunaki_Catch_Up {
 	 */
 	private function scan( array $state ) {
 		$to     = (int) $state['to'];
-		$from   = max( (int) $state['from'], $to - self::MAX_LOOKBACK );
+		$from   = max( (int) $state['from'] - self::DEACTIVATION_GRACE, $to - self::MAX_LOOKBACK );
 		$until  = min( time(), $to + self::ACTIVATION_GRACE );
 		$cursor = (int) ( $state['cursor'] ?? 0 );
 		$tries  = (int) ( $state['tries'] ?? 0 );
+
+		// The first pass covers the whole window. A later pass only has to
+		// cover what was paid since the pass before it began.
+		$floor = isset( $state['floor'] ) ? (int) $state['floor'] : $from;
+
+		// How far past reactivation this pass could see when it began. It stays
+		// the same for every batch of the pass: a later batch sees further, but
+		// only for IDs above the cursor. Missing part-way through a pass, it
+		// counts as no reach at all, so another pass follows.
+		$reach = $cursor > 0 ? (int) ( $state['reach'] ?? 0 ) : $until;
 
 		// IDs only, and no meta arguments: whether an order has a Kunaki record
 		// is checked in PHP, where it behaves the same under both order storages.
 		$ids = wc_get_orders( array(
 			'status'    => 'processing',
-			'date_paid' => $from . '...' . $until,
+			'date_paid' => $floor . '...' . $until,
 			'limit'     => -1,
 			'return'    => 'ids',
 			'orderby'   => 'ID',
@@ -187,8 +223,9 @@ class Kunaki_Catch_Up {
 			if ( 'held' === $outcome ) {
 				$held++;
 				// Counted straight away, so a batch that dies part-way has still
-				// told the admin about the orders it held.
-				update_option( self::NOTICE_OPTION, (int) get_option( self::NOTICE_OPTION, 0 ) + 1 );
+				// told the admin about the orders it held. report_held_orders()
+				// tells listeners, on this tick or the next one that gets there.
+				self::count_held_order();
 			} elseif ( 'sent' === $outcome ) {
 				$sent++;
 			}
@@ -198,12 +235,6 @@ class Kunaki_Catch_Up {
 
 		if ( $sent + $held > 0 ) {
 			delete_transient( Kunaki_Dashboard_Widget::TRANSIENT_KEY );
-		}
-
-		// Before the checks below, which can end this run early: these orders
-		// are held whatever happens to the window.
-		if ( $held > 0 ) {
-			$this->notify_orders_held( $held );
 		}
 
 		// Read the option from the database, not this request's cached copy. If
@@ -225,7 +256,11 @@ class Kunaki_Catch_Up {
 			'sent'   => $sent,
 			'held'   => $held,
 			'tries'  => 0,
+			'reach'  => $reach,
 		);
+		if ( isset( $state['floor'] ) ) {
+			$progress['floor'] = (int) $state['floor'];
+		}
 
 		if ( $unchecked ) {
 			if ( $tries + 1 < self::MAX_TRIES ) {
@@ -248,6 +283,18 @@ class Kunaki_Catch_Up {
 			return;
 		}
 
+		if ( $reach < $to + self::ACTIVATION_GRACE ) {
+			// This pass began while a request that started before reactivation
+			// could still pay an order. Go round once more for what has been
+			// paid since. From the first ID: such an order can have a lower ID
+			// than the ones already checked.
+			$progress['cursor'] = 0;
+			$progress['floor']  = max( $reach, $from );
+			unset( $progress['reach'] );
+			update_option( self::OPTION, $progress, false );
+			return;
+		}
+
 		delete_option( self::OPTION );
 		Kunaki_Logger::info( 'Catch-up scan finished.', array(
 			'from' => gmdate( 'c', $from ),
@@ -258,20 +305,37 @@ class Kunaki_Catch_Up {
 	}
 
 	/**
-	 * Tell listeners that this run held orders for a person.
-	 *
-	 * Once per run, not once per order: after a long break there can be many,
-	 * and each is listed on the Failures page. A listener that throws must not
-	 * get out, or this run's progress would not be saved.
-	 *
-	 * @param int $count How many orders this run held.
+	 * Count an order that now waits for a person: in the wp-admin notice, and
+	 * as one that listeners have not been told about yet.
 	 */
-	private function notify_orders_held( $count ) {
+	public static function count_held_order() {
+		update_option( self::NOTICE_OPTION, (int) get_option( self::NOTICE_OPTION, 0 ) + 1 );
+		update_option( self::UNREPORTED_OPTION, (int) get_option( self::UNREPORTED_OPTION, 0 ) + 1, false );
+	}
+
+	/**
+	 * Cron handler: tell listeners about held orders they have not heard of.
+	 *
+	 * Once per tick, not once per order: after a long break there can be many,
+	 * and each is listed on the Failures page. It reports what is owed, not
+	 * what this tick did, so orders held by a run that died before it got here
+	 * are reported by the next one.
+	 */
+	public function report_held_orders() {
 		try {
+			$count = (int) get_option( self::UNREPORTED_OPTION, 0 );
+			if ( $count < 1 ) {
+				return;
+			}
+
+			// Cleared first. A listener that ends the request would otherwise be
+			// called again on every tick, and stop the retry cron each time.
+			delete_option( self::UNREPORTED_OPTION );
+
 			/**
-			 * Fires when a catch-up scan run has held orders for someone to review.
+			 * Fires when orders have been held for someone to review.
 			 *
-			 * @param int $count How many orders this run held.
+			 * @param int $count How many held orders have not been reported before.
 			 */
 			do_action( 'kunaki_wc_catch_up_orders_held', $count );
 		} catch ( \Throwable $e ) {
@@ -288,7 +352,15 @@ class Kunaki_Catch_Up {
 	 */
 	private function check_order( $order_id, Kunaki_Order_Fulfillment $fulfillment ) {
 		$order = wc_get_order( $order_id );
-		if ( ! $order || 'processing' !== $order->get_status() ) {
+		if ( ! $order ) {
+			// WooCommerce catches its own errors while loading an order and
+			// returns false, so a failed read looks like a missing order. The
+			// paid-date query has just returned this ID. Thrown, it is tried
+			// again on the next ticks like any other order that can't be checked.
+			throw new \RuntimeException( 'WooCommerce could not load the order.' );
+		}
+
+		if ( 'processing' !== $order->get_status() ) {
 			return '';
 		}
 
@@ -435,8 +507,12 @@ class Kunaki_Catch_Up {
 
 	/**
 	 * Stop showing the notice. Called when the Failures page is opened.
+	 *
+	 * Someone has now seen the held orders, so there is nothing left to tell
+	 * listeners about either.
 	 */
 	public static function clear_notice() {
 		delete_option( self::NOTICE_OPTION );
+		delete_option( self::UNREPORTED_OPTION );
 	}
 }
