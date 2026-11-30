@@ -64,7 +64,9 @@ Version 1.4.0 and older can't do this, so the update to 1.5.0 is installed by ha
 
 Settings, order data, and product links are kept either way. Don't delete the plugin to update it: deleting runs the uninstall cleanup, which removes your settings, and also order and product data if **Remove Data on Uninstall** is on.
 
-Update notices come with the release ZIP. A copy installed from a git clone, or from one of the "Source code" archives, works as usual but is never told about a new version, because it lacks the library that checks.
+After an update, check on the **Plugins** page that the plugin is still active. **Update now** on the Plugins page and **Update Plugins** on Dashboard > Updates keep it switched on while its files are replaced. WordPress's older update screen doesn't: it switches the plugin off first and back on at the end, without telling the plugin either time. That screen is what the update button in the **View details** window leads to when the window was opened from Dashboard > Updates, and what **Update now** leads to with JavaScript off. If it is closed early, or the update fails part-way, the plugin stays off, and orders paid before you switch it back on are not found afterwards (see the limits under [Catching Up After Deactivation](#catching-up-after-deactivation)).
+
+Update notices come with the release ZIP. A copy installed from a git clone, or from one of the "Source code" archives, works as usual but is never told about a new version, because it lacks the library that checks. Its row on the Plugins page says so. The row also says so if the update checker is there and could not start.
 
 ### Screenshots
 
@@ -208,7 +210,7 @@ The scan never calls Kunaki. It writes the same failure record as any other unse
 
 Limits:
 
-- With no record of a deactivation, nothing is scanned, and waiting orders are retried however long the plugin was inactive. That covers a first install, the first update from 1.4.0 done by deactivating first, and a plugin that went inactive without WordPress running its deactivation hook (its files removed by hand).
+- With no record of a deactivation, nothing is scanned, and waiting orders are retried however long the plugin was inactive. That covers a first install, the first update from 1.4.0 done by deactivating first, and a plugin that went inactive without WordPress running its deactivation hook (its files removed by hand, or an update on WordPress's older update screen that never switched it back on, see [Updating](#updating)).
 - An order that returned to Processing during the gap but was first paid before it is not found, because the scan goes by paid date.
 - A customer who paid another shipping method for faster delivery gets Kunaki's cheapest option when you click Retry. To send it another way, place that order with Kunaki yourself. Kunaki bills its own shipping price whatever the customer paid.
 - Moving a held order out of Processing and back sends it if it has a Kunaki shipping choice, as it would any other unsent order.
@@ -275,7 +277,7 @@ The test suite runs entirely outside WordPress. No WordPress installation, no da
 
 This isolation strategy means tests execute in seconds, run in CI without infrastructure, and validate plugin logic without conflating it with WordPress behavior.
 
-629 unit tests cover:
+646 unit tests cover:
 
 | Area | What's Validated |
 |------|-----------------|
@@ -297,8 +299,8 @@ This isolation strategy means tests execute in seconds, run in CI without infras
 | Order Queries | Every order query works under legacy storage as well as HPOS (no `meta_query`, which WooCommerce ignores without HPOS) |
 | Bootstrap | Shipping method registration, hook registration, singleton orchestrator, admin asset loading per screen |
 | Uninstall | Order history, product links and the record of when the plugin was inactive kept by default, locks, cached rates and what the update checker stored always removed, all data removed when the store opts in |
-| Updater | Pointing the update library at this repository, offering only a release that carries the built ZIP (never a source archive, a tag or a branch), a ZIP name that matches what the release workflow builds, doing nothing when the library is missing, switching the checker off if it can't be fully set up, that the installed library is the pinned version and has what the plugin calls, and that the main file starts it whether or not WooCommerce is active |
-| Release Check | The check a release ZIP has to pass before it is published: refused without the updater file, without the update library (what `git archive` or a build that leaves `vendor/` out would produce), with a library that lacks what the plugin calls, or with the library at any commit but the one that was read and tested; that the library Composer installs today is that commit; and that the release workflow runs the check on the ZIP it built, before publishing it |
+| Updater | Building the update library's checker for this repository from the library version in `vendor/` (not a newer one another plugin has loaded), offering only a release that carries the built ZIP (never a source archive, a tag or a branch), setting both limits before the checker exists so that one which fails part-way is limited too, a ZIP name that matches what the release workflow builds, doing nothing when the library is missing, a library that throws never taking the plugin down, the note on the Plugins page when update notices are off and why, what "Check for updates" says when the newest release has no ZIP, that the installed library is the pinned version and has the classes, methods and names the plugin relies on, and that the main file starts it whether or not WooCommerce is active and after its own deactivation hook |
+| Release Check | The check a release ZIP has to pass before it is published: refused without the updater file, without the update library (what `git archive` or a build that leaves `vendor/` out would produce), with a library that lacks the classes the plugin builds or has files of theirs missing, or with the library at any commit but the one that was read and tested; that the library Composer installs today is that commit; and that the release workflow runs the check on the ZIP it built, before publishing it |
 | Encryption | AES-256-GCM round-trip, invalid/corrupt input handling, salt rotation detection, and that listeners are told once and can't break reading the password |
 
 ```bash

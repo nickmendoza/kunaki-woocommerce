@@ -98,7 +98,7 @@ Yes. Under **WooCommerce > Settings > Kunaki > Alerts**, turn on alerts and choo
 
 = How do I update the plugin? =
 
-From version 1.5.0, updates appear in WordPress under **Dashboard > Updates** and on the **Plugins** page, like any other plugin. Version 1.4.0 and older are updated by hand, once: download the ZIP from the latest GitHub release, go to **Plugins > Add New > Upload Plugin**, upload it, and choose **Replace current with uploaded**. Your settings and order data are kept. Don't delete the plugin to update it.
+From version 1.5.0, updates appear in WordPress under **Dashboard > Updates** and on the **Plugins** page, like any other plugin. Version 1.4.0 and older are updated by hand, once: download the ZIP from the latest GitHub release, go to **Plugins > Add New > Upload Plugin**, upload it, and choose **Replace current with uploaded**. Your settings and order data are kept. Don't delete the plugin to update it. After an update, check on the **Plugins** page that the plugin is still active.
 
 = Is my password stored securely? =
 
