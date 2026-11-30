@@ -454,6 +454,12 @@ case 'updates':
   delete_option('mock_github_log'); do_action($hook); $u=get_site_transient('update_plugins'); return is_object($u)&&isset($u->response[$file])?$u->response[$file]:null; };
  $asked=function($part){ foreach(get_option('mock_github_log',[]) as $url) if(false!==strpos($url,$part)) return true; return false; };
  t('updates: the update checker is running, and its check is scheduled', class_exists('Kunaki_Updater') && false!==wp_next_scheduled($hook) && false!==has_action($hook), [class_exists('Kunaki_Updater'),wp_next_scheduled($hook),has_action($hook)]);
+ // The library keeps its checker where a second one for the same slug would be told about it.
+ $checker=null; foreach(($GLOBALS['wp_filter']['puc_is_slug_in_use-kunaki-woocommerce']->callbacks[10]??[]) as $cb){ if(is_array($cb['function'])&&is_object($cb['function'][0])) $checker=$cb['function'][0]; }
+ t('updates: the checker is built from the library version in the vendor folder, for this plugin', $checker && ltrim(Kunaki_Updater::CHECKER,'\\')===get_class($checker) && ltrim(Kunaki_Updater::API,'\\')===get_class($checker->getVcsApi()) && $file===$checker->pluginFile && 'kunaki-woocommerce'===$checker->slug, $checker?[get_class($checker),$checker->pluginFile,$checker->slug]:null);
+ // WordPress runs deactivation callbacks in the order they were registered. Recording the start of the gap has to come first.
+ $order=[]; foreach(($GLOBALS['wp_filter']['deactivate_'.$file]->callbacks[10]??[]) as $cb){ $f=$cb['function']; $order[]=$f instanceof Closure?'plugin':(is_array($f)&&is_object($f[0])?get_class($f[0]):'other'); }
+ t('updates: at deactivation the plugin\'s own callback runs before the update library\'s', 2===count($order) && 'plugin'===$order[0] && false!==strpos($order[1],'Scheduler'), $order);
  $o=$offer(['tag'=>'v99.0.0','zip'=>true]);
  t('updates: a newer release with the ZIP is offered, with that ZIP as the download', $o && '99.0.0'===$o->new_version && $zip===$o->package, $o);
  t('updates: GitHub was asked for the latest release', $asked('/releases/latest'), get_option('mock_github_log'));

@@ -1,4 +1,4 @@
-import json,re,subprocess,sys,urllib.parse,urllib.request,http.cookiejar,time,concurrent.futures as cf
+import html,json,re,subprocess,sys,urllib.parse,urllib.request,http.cookiejar,time,concurrent.futures as cf
 B='http://127.0.0.1:18088'; R=[]
 def wp(*a,env=None):
     cmd=['docker','exec','-e','WORDPRESS_DEBUG=1']+sum([['-e',f'{k}={v}'] for k,v in (env or {}).items()],[])+['-i','kunakistaging-cli-1','wp']+list(a)
@@ -119,6 +119,18 @@ def admin():
     h=save({**ON,'kunaki_wc_alert_slack_webhook':'https://hooks.slack.com/services/T0/B0/X0'})
     t('valid Slack URL saves with no warning',REFUSED not in h and MISSING not in h and hook()=='https://hooks.slack.com/services/T0/B0/X0',hook())
     h=save({'kunaki_wc_alert_slack_enabled':'1','kunaki_wc_alert_slack_webhook':''}); t('no Slack warning while alerts are off',REFUSED not in h and MISSING not in h and hook()=='',hook())
+def plugins_row():
+    # The plugin's row on the Plugins page, as the admin that admin() logged in.
+    h=urllib.request.urlopen(B+'/wp-admin/plugins.php',timeout=60).read().decode(); m=re.search(r'<tr[^>]*data-plugin="kunaki-woocommerce/kunaki-woocommerce.php".*?</tr>',h,re.S)
+    return m.group(0) if m else ''
+def updates_admin():
+    row=plugins_row(); t('plugins page: with the update checker running the row offers "Check for updates" and has no note','puc_check_for_updates=1' in row and 'No update notices' not in row,row[-700:])
+    # "Check for updates", clicked while the newest release has no ZIP. The library can only say it couldn't connect or is configured incorrectly.
+    wp('eval','update_option("mock_github_release",array("tag"=>"v99.0.0","zip"=>false),false);')
+    m=re.search(r'href="([^"]*puc_check_for_updates=1[^"]*)"',row); u=html.unescape(m.group(1)) if m else ''; u=u if u.startswith('http') else B+'/wp-admin/'+u
+    h=urllib.request.urlopen(u,timeout=60).read().decode() if m else ''; n=re.findall(r'<div class="notice[^>]*>.*?</div>',h,re.S)
+    t('plugins page: "Check for updates" while the newest release has no ZIP says that, and that nothing is wrong with the site','has no ZIP this plugin can install' in h and 'Nothing is wrong with this site' in h and 'configured incorrectly' not in h,n[:3] or h[:200])
+    wp('option','delete','mock_github_release'); wp('option','delete','mock_github_log')
 def stampede():
     print('--- concurrent breaker: 8 real processes after cooldown')
     wp('option','update','mock_kunaki_mode','ok'); wp('eval','update_option("kunaki_wc_circuit_breaker",wp_json_encode(["state"=>"open","failure_count"=>5,"last_failure_at"=>time()-999,"opened_at"=>time()-999]),false);')
@@ -147,6 +159,7 @@ def uninstall():
     # This copy has no vendor folder, like a git clone or GitHub's "Source code" archive.
     nolib=wp('eval','echo (int)in_array("kunaki-woocommerce/kunaki-woocommerce.php",(array)get_option("active_plugins"),true).(int)class_exists("Kunaki_Updater").(int)(false!==wp_next_scheduled("puc_cron_check_updates-kunaki-woocommerce"));')
     t('a copy without the update library still activates, and checks for nothing',nolib=='110',nolib)
+    row=plugins_row(); t('and its row on the Plugins page says it shows no update notices, and what to install to get them','No update notices: this copy' in row and 'Install the ZIP from the latest GitHub release' in row and 'puc_check_for_updates' not in row,row[-700:])
     t('after reinstall the order is still linked',wp('eval',f'echo wc_get_order({oid})->get_meta("_kunaki_order_id");')=='KEEPME')
     wp('option','update','kunaki_wc_delete_data_on_uninstall','yes'); wp('plugin','deactivate','kunaki-woocommerce'); wp('plugin','uninstall','kunaki-woocommerce')
     t('opt-in uninstall removes order data',wp('eval',f'echo "[".wc_get_order({oid})->get_meta("_kunaki_order_id")."]";')=='[]',wp('eval',f'echo "[".wc_get_order({oid})->get_meta("_kunaki_order_id")."]";')); t('opt-in uninstall removes product link',wp('post','meta','get',pid,'_kunaki_product_id')=='')
@@ -179,7 +192,7 @@ for mode in ['disable','enable']:
     scen('catchup2')
     print('--- refunds between payment and submission'); scen('refund')
 admin(); stampede()
-print('--- update notices from GitHub releases'); scen('updates')
+print('--- update notices from GitHub releases'); scen('updates'); updates_admin()
 print('--- WP-CLI command on real install'); print(wp('kunaki','sync','--dry-run')[:300]); print(wp('kunaki','sync')[:300])
 print('--- plugin compat'); print(wp('eval','echo wp_json_encode(\\Automattic\\WooCommerce\\Utilities\\FeaturesUtil::get_compatible_plugins_for_feature("cart_checkout_blocks"));'))
 uninstall()

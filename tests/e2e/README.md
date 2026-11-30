@@ -44,3 +44,4 @@ All passwords and emails in these files are throwaway values for the disposable 
 - To switch order storage, use `wp wc hpos enable` and `wp wc hpos disable`. `wp option update` doesn't switch it.
 - `setup.sh` copies the update checker's library into the plugin, as the release ZIP has it. The reinstall near the end copies the plugin without it, which is what a git clone looks like: the plugin must still activate, with no update check.
 - The update checker asks GitHub at most every 12 hours. The `updates` scenario turns that limit off with the library's `puc_check_now-kunaki-woocommerce` filter.
+- `updates_admin()` reads the plugin's row on the real Plugins page, as the admin that `admin()` logged in, and follows the row's own "Check for updates" link while the faked GitHub reports a release with no ZIP. The row is read once more after the reinstall without the library, where it has to say that this copy shows no update notices.
