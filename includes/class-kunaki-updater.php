@@ -38,6 +38,37 @@ class Kunaki_Updater {
 	const API     = '\YahnisElsts\PluginUpdateChecker\v6p0\Vcs\GitHubApi';
 	const CHECKER = '\YahnisElsts\PluginUpdateChecker\v6p0\Vcs\PluginUpdateChecker';
 
+	/**
+	 * What the checker builds every time it is built, in the order it builds
+	 * them. load_library() loads these before init() builds the checker.
+	 *
+	 * The checker hooks itself into WordPress as it goes. One that stopped at
+	 * a class it couldn't load would stay hooked in, half-built, and fail on
+	 * every wp-admin request: the scheduler is hooked to admin_init before
+	 * the state it reads exists. A constructor that throws hands nothing back,
+	 * so there would be nothing to unhook it with.
+	 *
+	 * Two more are built only sometimes, and are left off on purpose: one
+	 * under WP-CLI, and the debug panel's when Debug Bar is active. Both come
+	 * after everything the checker's hooks read, so one that stopped there
+	 * still runs. And these classes come from whichever copy of this version
+	 * of the library was loaded first, which may be another plugin's. The
+	 * library does without its debug panel where that folder is missing, so
+	 * a copy trimmed that way is whole, and asking for the panel here would
+	 * turn it down.
+	 *
+	 * When the library is updated, read its three constructors again and run
+	 * tests/e2e, which checks this list against what building the checker
+	 * really loads.
+	 */
+	const PARTS = array(
+		'\YahnisElsts\PluginUpdateChecker\v6p0\Plugin\Package',
+		'\YahnisElsts\PluginUpdateChecker\v6p0\Scheduler',
+		'\YahnisElsts\PluginUpdateChecker\v6p0\UpgraderStatus',
+		'\YahnisElsts\PluginUpdateChecker\v6p0\StateStore',
+		'\YahnisElsts\PluginUpdateChecker\v6p0\Plugin\Ui',
+	);
+
 	/** The ZIP the release workflow builds and attaches, such as kunaki-woocommerce-v1.5.0.zip. */
 	const ZIP_PATTERN = '/^kunaki-woocommerce-.+\.zip$/';
 
@@ -52,12 +83,17 @@ class Kunaki_Updater {
 	 * Nothing is thrown from here. This runs every time the plugin loads, and
 	 * update notices are not worth taking order fulfillment down for.
 	 *
-	 * One thing can't be caught: a library with files missing, on older PHP. A
-	 * failed require before PHP 8.0, and a missing trait before PHP 8.5, stop
-	 * PHP outright. A release in that state isn't published (the release
-	 * workflow loads these classes from the ZIP first), so it takes damage to
-	 * the files on the store's own disk, which the plugin's other files are no
-	 * safer from.
+	 * A library that lacks something the checker is built from is turned down
+	 * by load_library(), before anything is built or hooked in (see PARTS).
+	 *
+	 * Two things can't be caught. On older PHP, some missing files stop PHP
+	 * outright: a failed require before PHP 8.0, and a missing trait before
+	 * PHP 8.5. And a file the library only loads later, to run a check or to
+	 * show what it found, fails then, in wp-admin or in cron. A release in
+	 * either state isn't published (the release workflow compares the
+	 * library's code in the ZIP with the installed copy, file by file), so
+	 * both take damage to the files on the store's own disk, which the
+	 * plugin's other files are no safer from.
 	 *
 	 * @param string $plugin_file Full path of the main plugin file.
 	 * @return bool Whether the update checker is running.
@@ -128,6 +164,7 @@ class Kunaki_Updater {
 	 *
 	 * @param string $plugin_file Full path of the main plugin file.
 	 * @return string[]|null The API class and the checker class to build, in that order, or null when the library isn't there.
+	 * @throws \RuntimeException When the library is there and part of it can't be loaded.
 	 */
 	public static function load_library( $plugin_file ) {
 		$library = dirname( $plugin_file ) . '/' . self::LIBRARY;
@@ -138,6 +175,15 @@ class Kunaki_Updater {
 		// This file, not vendor/autoload.php. In a development checkout
 		// Composer's autoloader would also load the test libraries.
 		require_once $library;
+
+		// The two classes init() builds, and what the checker always builds in
+		// turn. Loaded now, so that none of it is first asked for half-way
+		// through building the checker (see PARTS).
+		foreach ( array_merge( array( self::API, self::CHECKER ), self::PARTS ) as $class ) {
+			if ( ! class_exists( $class ) ) {
+				throw new \RuntimeException( 'part of its library is missing: ' . ltrim( $class, '\\' ) );
+			}
+		}
 
 		return array( self::API, self::CHECKER );
 	}

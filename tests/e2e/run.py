@@ -119,9 +119,13 @@ def admin():
     h=save({**ON,'kunaki_wc_alert_slack_webhook':'https://hooks.slack.com/services/T0/B0/X0'})
     t('valid Slack URL saves with no warning',REFUSED not in h and MISSING not in h and hook()=='https://hooks.slack.com/services/T0/B0/X0',hook())
     h=save({'kunaki_wc_alert_slack_enabled':'1','kunaki_wc_alert_slack_webhook':''}); t('no Slack warning while alerts are off',REFUSED not in h and MISSING not in h and hook()=='',hook())
-def plugins_row():
+def page(p):
+    # A page as the admin that admin() logged in: its status and its HTML. An error page is handed back, not raised.
+    try: r=urllib.request.urlopen(B+p,timeout=60); return r.status,r.read().decode()
+    except urllib.error.HTTPError as e: return e.code,e.read().decode(errors='replace')
+def plugins_row(h=None):
     # The plugin's row on the Plugins page, as the admin that admin() logged in.
-    h=urllib.request.urlopen(B+'/wp-admin/plugins.php',timeout=60).read().decode(); m=re.search(r'<tr[^>]*data-plugin="kunaki-woocommerce/kunaki-woocommerce.php".*?</tr>',h,re.S)
+    h=page('/wp-admin/plugins.php')[1] if h is None else h; m=re.search(r'<tr[^>]*data-plugin="kunaki-woocommerce/kunaki-woocommerce.php".*?</tr>',h,re.S)
     return m.group(0) if m else ''
 def updates_admin():
     row=plugins_row(); t('plugins page: with the update checker running the row offers "Check for updates" and has no note','puc_check_for_updates=1' in row and 'No update notices' not in row,row[-700:])
@@ -131,6 +135,29 @@ def updates_admin():
     h=urllib.request.urlopen(u,timeout=60).read().decode() if m else ''; n=re.findall(r'<div class="notice[^>]*>.*?</div>',h,re.S)
     t('plugins page: "Check for updates" while the newest release has no ZIP says that, and that nothing is wrong with the site','has no ZIP this plugin can install' in h and 'Nothing is wrong with this site' in h and 'configured incorrectly' not in h,n[:3] or h[:200])
     wp('option','delete','mock_github_release'); wp('option','delete','mock_github_log')
+def damaged_library():
+    # The library hooks its checker into WordPress while the checker is being built. One that stopped at a class it couldn't load
+    # would stay hooked in, half-built, and every wp-admin request would fail. So the plugin first loads what the checker builds
+    # every time (Kunaki_Updater::PARTS), and turns down a library that lacks any of it before anything is built.
+    lib='/var/www/html/wp-content/plugins/kunaki-woocommerce/vendor/yahnis-elsts/plugin-update-checker/'
+    sh=lambda c: subprocess.run(['docker','exec','-i','kunakistaging-cli-1','sh','-c',c],capture_output=True,text=True)
+    files=json.loads(wp('eval','$l=dirname(WP_PLUGIN_DIR."/kunaki-woocommerce/".Kunaki_Updater::LIBRARY); $o=[]; foreach(Kunaki_Updater::PARTS as $c) $o[]=substr((new ReflectionClass($c))->getFileName(),strlen($l)+1); echo wp_json_encode($o);') or '[]')
+    t('the plugin names five parts of the update library to load before the checker is built',len(files)==5,files)
+    for f in files:
+        sh(f'mv {lib}{f} {lib}{f}.gone')
+        try:
+            code,h=page('/wp-admin/plugins.php'); row=plugins_row(h)
+            # The first thing a checker hooks as it is built, and its scheduled check.
+            hooked=wp('eval','echo (int)has_filter("puc_is_slug_in_use-kunaki-woocommerce").(int)has_action("puc_cron_check_updates-kunaki-woocommerce");')
+        finally: sh(f'mv {lib}{f}.gone {lib}{f}')
+        t(f'a copy whose update library lacks {f}: wp-admin still loads, no checker is hooked in, and the row says it could not start',code==200 and hooked=='00' and 'No update notices: the update checker could not start (part of its library is missing' in row and 'puc_check_for_updates' not in row,(code,hooked,row[-400:] or h[:300]))
+    row=plugins_row(); t('with those files back, the update checker runs again','puc_check_for_updates=1' in row and 'No update notices' not in row,row[-400:])
+    # The other way round: with the library whole, building the checker loads no file of it that wasn't loaded beforehand. Run
+    # where the plugin hasn't loaded yet, which takes WP-CLI. There the checker also builds its WP-CLI trigger, which is left
+    # off the list on purpose: it comes after everything the checker's hooks read.
+    code='$f=WP_PLUGIN_DIR."/kunaki-woocommerce/kunaki-woocommerce.php"; require dirname($f)."/includes/class-kunaki-updater.php"; $l=dirname(dirname($f)."/".Kunaki_Updater::LIBRARY); $in=function() use($l){ $o=[]; foreach(get_included_files() as $p){ if(0===strpos($p,$l)) $o[]=substr($p,strlen($l)+1); } return $o; }; $n=count($in()); Kunaki_Updater::load_library($f); $a=$in(); $ok=Kunaki_Updater::init($f); echo wp_json_encode([$n,count($a),$ok,(int)has_action("puc_cron_check_updates-kunaki-woocommerce"),array_values(array_diff($in(),$a))]);'
+    r=json.loads(wp('eval',code,'--skip-plugins=kunaki-woocommerce') or 'null')
+    t('building the checker loads no file of the library that the plugin had not loaded first, but the one only WP-CLI builds',isinstance(r,list) and r[0]==0 and r[1]>0 and r[2] is True and r[3]==1 and r[4]==['Puc/v6p0/WpCliCheckTrigger.php'],r)
 def stampede():
     print('--- concurrent breaker: 8 real processes after cooldown')
     wp('option','update','mock_kunaki_mode','ok'); wp('eval','update_option("kunaki_wc_circuit_breaker",wp_json_encode(["state"=>"open","failure_count"=>5,"last_failure_at"=>time()-999,"opened_at"=>time()-999]),false);')
@@ -192,7 +219,7 @@ for mode in ['disable','enable']:
     scen('catchup2')
     print('--- refunds between payment and submission'); scen('refund')
 admin(); stampede()
-print('--- update notices from GitHub releases'); scen('updates'); updates_admin()
+print('--- update notices from GitHub releases'); scen('updates'); updates_admin(); damaged_library()
 print('--- WP-CLI command on real install'); print(wp('kunaki','sync','--dry-run')[:300]); print(wp('kunaki','sync')[:300])
 print('--- plugin compat'); print(wp('eval','echo wp_json_encode(\\Automattic\\WooCommerce\\Utilities\\FeaturesUtil::get_compatible_plugins_for_feature("cart_checkout_blocks"));'))
 uninstall()

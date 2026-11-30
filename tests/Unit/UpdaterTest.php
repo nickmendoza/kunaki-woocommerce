@@ -16,6 +16,8 @@ use Kunaki_Updater;
  */
 class UpdaterTest extends KunakiTestCase {
 
+	use BuildsPluginFolders;
+
 	const PLUGIN_FILE = '/var/www/wp-content/plugins/kunaki-woocommerce/kunaki-woocommerce.php';
 
 	const ROW = 'kunaki-woocommerce/kunaki-woocommerce.php';
@@ -29,6 +31,7 @@ class UpdaterTest extends KunakiTestCase {
 		FakeUpdateChecker::$built  = array();
 
 		UpdaterWithStandIns::$looked_beside = array();
+		UpdaterWithStandIns::$turns_down    = null;
 
 		Functions\when( 'wp_normalize_path' )->alias( function ( $path ) {
 			return str_replace( '\\', '/', $path );
@@ -36,6 +39,11 @@ class UpdaterTest extends KunakiTestCase {
 		Functions\when( 'plugin_basename' )->alias( function ( $path ) {
 			return basename( dirname( $path ) ) . '/' . basename( $path );
 		} );
+	}
+
+	protected function tear_down() {
+		$this->delete_builds();
+		parent::tear_down();
 	}
 
 	// ── What the library is told ───────────────────────────────────────
@@ -160,6 +168,114 @@ class UpdaterTest extends KunakiTestCase {
 		$this->assertNull( Kunaki_Updater::load_library( sys_get_temp_dir() . '/kunaki-no-such-folder/kunaki-woocommerce.php' ) );
 	}
 
+	// The library hooks its checker into WordPress while the checker is being
+	// built. One that stopped at a class it couldn't load would stay hooked
+	// in, half-built, and wp-admin would fail on every request. So what the
+	// checker is made of, and what it builds every time, is loaded first, and
+	// a library without one of them is turned down before anything is built.
+	//
+	// These run the real load_library() on a copy of the library with a file
+	// taken out, in a process that has loaded nothing else. That building the
+	// checker asks for nothing else it needs is checked on a real install
+	// (tests/e2e), where the library's constructor can run.
+
+	public function test_a_whole_library_is_loaded_and_its_two_classes_handed_back() {
+		$this->assertSame(
+			array( 0, json_encode( array( Kunaki_Updater::API, Kunaki_Updater::CHECKER ) ) ),
+			$this->load_in_a_new_process( $this->build() )
+		);
+	}
+
+	/**
+	 * @dataProvider what_the_checker_is_made_of
+	 */
+	public function test_a_library_without_something_the_checker_is_made_of_is_turned_down( $class ) {
+		$build = $this->build();
+		unlink( $build . substr( ( new \ReflectionClass( $class ) )->getFileName(), strlen( $this->root() ) ) );
+
+		// Thrown, not a PHP error that ends the process: init() catches it.
+		$this->assertSame(
+			array( 0, 'RuntimeException: part of its library is missing: ' . ltrim( $class, '\\' ) ),
+			$this->load_in_a_new_process( $build )
+		);
+	}
+
+	public function what_the_checker_is_made_of() {
+		$classes = array();
+		foreach ( array_merge( array( Kunaki_Updater::API, Kunaki_Updater::CHECKER ), Kunaki_Updater::PARTS ) as $class ) {
+			$classes[ substr( $class, strlen( '\\YahnisElsts\\PluginUpdateChecker\\' ) ) ] = array( $class );
+		}
+
+		return $classes;
+	}
+
+	public function test_a_part_whose_own_parent_is_missing_is_turned_down_as_well() {
+		// The file a part is in is there, and the class it extends is not.
+		$parent = ( new \ReflectionClass( Kunaki_Updater::PARTS[0] ) )->getParentClass();
+		$build  = $this->build();
+		unlink( $build . substr( $parent->getFileName(), strlen( $this->root() ) ) );
+
+		list( $status, $output ) = $this->load_in_a_new_process( $build );
+
+		$this->assertSame( 0, $status, $output );
+		$this->assertStringStartsWith( 'Error: Class ', $output );
+		$this->assertStringContainsString( $parent->getShortName(), $output );
+	}
+
+	/**
+	 * @dataProvider what_the_checker_only_builds_sometimes
+	 */
+	public function test_a_library_without_what_the_checker_only_builds_sometimes_is_not_turned_down( $path ) {
+		// The classes come from whichever copy of this version was loaded
+		// first, which may be another plugin's. The library runs without its
+		// debug panel where that folder is missing, so a copy trimmed that
+		// way is whole. Asking for these would leave a store with a working
+		// library and no update notices.
+		$build = $this->build();
+		$path  = $this->library_in( $build ) . '/Puc/' . $this->installed_version() . '/' . $path;
+		$this->assertFileExists( $path );
+		is_dir( $path ) ? $this->delete_folder( $path ) : unlink( $path );
+
+		$this->assertSame(
+			array( 0, json_encode( array( Kunaki_Updater::API, Kunaki_Updater::CHECKER ) ) ),
+			$this->load_in_a_new_process( $build )
+		);
+	}
+
+	public function what_the_checker_only_builds_sometimes() {
+		return array(
+			'the debug panel, for Debug Bar' => array( 'DebugBar' ),
+			'the trigger, under WP-CLI'      => array( 'WpCliCheckTrigger.php' ),
+		);
+	}
+
+	public function test_every_part_is_something_the_checker_builds() {
+		// Read from the library, because building a checker needs WordPress.
+		// A part that nothing builds any more would be loaded on every request
+		// for nothing, and would hide that the list needs reading again.
+		$built = '';
+		foreach ( array( 'UpdateChecker.php', 'Plugin/UpdateChecker.php' ) as $file ) {
+			$built .= (string) file_get_contents( dirname( dirname( __DIR__, 2 ) . '/' . Kunaki_Updater::LIBRARY ) . '/Puc/' . $this->installed_version() . '/' . $file );
+		}
+
+		$prefix = '\\YahnisElsts\\PluginUpdateChecker\\' . $this->installed_version() . '\\';
+		$names  = array();
+		foreach ( Kunaki_Updater::PARTS as $class ) {
+			$this->assertStringStartsWith( $prefix, $class );
+			$names[] = substr( $class, strlen( $prefix ) );
+		}
+		// Spelled out, in the order the checker builds them: the tests above are
+		// made from the list, so one taken off it would not be missed there.
+		$this->assertSame( array( 'Plugin\\Package', 'Scheduler', 'UpgraderStatus', 'StateStore', 'Plugin\\Ui' ), $names );
+
+		foreach ( Kunaki_Updater::PARTS as $class ) {
+			$this->assertTrue( class_exists( $class ), $class );
+
+			$name = ( new \ReflectionClass( $class ) )->getShortName();
+			$this->assertMatchesRegularExpression( '/new ' . $name . '\(/', $built, $name . ' is not built by the checker.' );
+		}
+	}
+
 	// ── When it can't start ────────────────────────────────────────────
 
 	public function test_a_plugin_folder_without_the_library_shows_no_updates_and_still_loads() {
@@ -172,6 +288,19 @@ class UpdaterTest extends KunakiTestCase {
 		FakeVcsApi::$fails_at = 'construct';
 
 		$this->assertFalse( $this->start() );
+	}
+
+	public function test_a_library_that_is_turned_down_is_never_built() {
+		// Not the API, not the checker, and nothing of the plugin's own hooked
+		// in for a checker that isn't there.
+		UpdaterWithStandIns::$turns_down = 'part of its library is missing: Some\\Part';
+		Filters\expectAdded( Kunaki_Updater::STRATEGIES_FILTER )->never();
+		Filters\expectAdded( 'site_transient_' . Kunaki_Updater::MANUAL_CHECK_ERRORS )->never();
+
+		$this->assertFalse( $this->start() );
+
+		$this->assertSame( array(), FakeVcsApi::$built );
+		$this->assertSame( array(), FakeUpdateChecker::$built );
 	}
 
 	/**
@@ -231,6 +360,16 @@ class UpdaterTest extends KunakiTestCase {
 		$this->assertCount( 2, $links );
 		// The error is escaped: it is text from wherever the failure came from.
 		$this->assertSame( 'No update notices: the update checker could not start (library &lt;b&gt;blew up&lt;/b&gt;).', $links[1] );
+	}
+
+	public function test_a_library_that_was_turned_down_is_named_on_the_plugins_page() {
+		Filters\expectAdded( 'plugin_row_meta' )->once()->with( \Mockery::capture( $row_meta ), 10, 2 );
+		UpdaterWithStandIns::$turns_down = 'part of its library is missing: Some\\Part';
+
+		$this->start();
+
+		$links = $row_meta( array( 'Version 1.5.0' ), self::ROW );
+		$this->assertSame( 'No update notices: the update checker could not start (part of its library is missing: Some\\Part).', $links[1] );
 	}
 
 	public function test_the_note_is_only_on_this_plugin_s_row() {
@@ -404,8 +543,15 @@ class UpdaterWithStandIns extends Kunaki_Updater {
 	/** @var string[] The plugin files the library was looked for beside. */
 	public static $looked_beside = array();
 
+	/** @var string|null What to turn the library down with, as the real load_library() does one with a part missing. */
+	public static $turns_down = null;
+
 	public static function load_library( $plugin_file ) {
 		self::$looked_beside[] = $plugin_file;
+
+		if ( null !== self::$turns_down ) {
+			throw new \RuntimeException( self::$turns_down );
+		}
 
 		return array( FakeVcsApi::class, FakeUpdateChecker::class );
 	}

@@ -27,8 +27,10 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 // Fakes GitHub for the update checker, so the checks never use the network.
 // GitHub is unreachable unless mock_github_release holds the latest release to
 // report: array( 'tag' => 'v9.9.9', 'zip' => true ). 'zip' is whether the release
-// has the ZIP the release workflow attaches. Every URL asked for is kept in
-// mock_github_log.
+// has the ZIP the release workflow attaches. 'header' is the version in the main
+// plugin file at that tag, which the library asks for and goes by: the tag's
+// unless given, or false for a file that can't be fetched. Every URL asked for
+// is kept in mock_github_log.
 add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 	$host = (string) wp_parse_url( $url, PHP_URL_HOST );
 	if ( 'github.com' !== $host && '.github.com' !== substr( $host, -11 ) && '.githubusercontent.com' !== substr( $host, -22 ) ) { return $pre; }
@@ -36,9 +38,17 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 	$release = get_option( 'mock_github_release' );
 	if ( ! is_array( $release ) ) { return new WP_Error( 'http_request_failed', 'mock: GitHub unreachable' ); }
 	$reply = function ( $code, $data ) { return array( 'headers' => array(), 'body' => wp_json_encode( $data ), 'response' => array( 'code' => $code, 'message' => 200 === $code ? 'OK' : 'Not Found' ), 'cookies' => array(), 'filename' => null ); };
-	if ( '/repos/nickmendoza/kunaki-woocommerce/releases/latest' !== wp_parse_url( $url, PHP_URL_PATH ) ) { return $reply( 404, array( 'message' => 'Not Found' ) ); }
 	$tag  = (string) $release['tag'];
 	$repo = 'nickmendoza/kunaki-woocommerce';
+	$path = (string) wp_parse_url( $url, PHP_URL_PATH );
+	$main = WP_PLUGIN_DIR . '/kunaki-woocommerce/kunaki-woocommerce.php';
+	if ( "/repos/$repo/contents/kunaki-woocommerce.php" === $path && is_readable( $main ) && false !== ( $release['header'] ?? null ) ) {
+		// The installed file, with the version changed.
+		$version = isset( $release['header'] ) ? (string) $release['header'] : ltrim( $tag, 'v' );
+		$source  = preg_replace( '/^( \* Version:\s*)\S+$/m', '${1}' . $version, (string) file_get_contents( $main ), 1 );
+		return $reply( 200, array( 'name' => 'kunaki-woocommerce.php', 'encoding' => 'base64', 'content' => base64_encode( $source ) ) );
+	}
+	if ( "/repos/$repo/releases/latest" !== $path ) { return $reply( 404, array( 'message' => 'Not Found' ) ); }
 	$zip  = 'kunaki-woocommerce-' . $tag . '.zip';
 	return $reply( 200, array(
 		'tag_name'    => $tag,

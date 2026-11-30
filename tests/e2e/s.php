@@ -463,8 +463,17 @@ case 'updates':
  $o=$offer(['tag'=>'v99.0.0','zip'=>true]);
  t('updates: a newer release with the ZIP is offered, with that ZIP as the download', $o && '99.0.0'===$o->new_version && $zip===$o->package, $o);
  t('updates: GitHub was asked for the latest release', $asked('/releases/latest'), get_option('mock_github_log'));
+ t('updates: and for the main plugin file as it is at that tag', $asked('/contents/kunaki-woocommerce.php?ref=v99.0.0'), get_option('mock_github_log'));
  $o=$offer(['tag'=>'v'.KUNAKI_WC_VERSION,'zip'=>true]);
  t('updates: the installed version is not offered as an update', null===$o && $asked('/releases/latest'), [$o,get_option('mock_github_log')]);
+ // The version in that file's header is what the library goes by, and the tag's only when it can't fetch the file. So the
+ // release workflow refuses a tag that isn't the header's version (.github/scripts/check-release-zip.php).
+ $o=$offer(['tag'=>'v99.0.0','zip'=>true,'header'=>KUNAKI_WC_VERSION]);
+ t('updates: a release tagged without the version bump is not offered, whatever its tag says', null===$o && $asked('/contents/kunaki-woocommerce.php?ref=v99.0.0'), [$o,get_option('mock_github_log')]);
+ $o=$offer(['tag'=>'v'.KUNAKI_WC_VERSION,'zip'=>true,'header'=>'99.0.0']);
+ t('updates: and a version ahead of its tag is offered under the header\'s number, in the ZIP named after the tag', $o && '99.0.0'===$o->new_version && false!==strpos($o->package,'kunaki-woocommerce-v'.KUNAKI_WC_VERSION.'.zip'), $o);
+ $o=$offer(['tag'=>'v99.0.0','zip'=>true,'header'=>false]);
+ t('updates: when that file can\'t be fetched, the release is offered under the tag\'s number', $o && '99.0.0'===$o->new_version && $asked('/contents/kunaki-woocommerce.php?ref=v99.0.0'), [$o,get_option('mock_github_log')]);
  // Left to its defaults the library would offer GitHub's "Source code" archive here, then the newest tag, then a branch.
  // None has the vendor folder, so a store that took one would lose the update checker.
  $o=$offer(['tag'=>'v99.0.0','zip'=>false]);

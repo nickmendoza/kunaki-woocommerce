@@ -9,25 +9,21 @@ use Kunaki_Updater;
  * (.github/scripts/check-release-zip.php).
  *
  * From 1.5.0 on, the newest release ZIP is offered to every store as an update.
- * One without the update checker's library would cost a store every later
- * update, and one with a library nobody read would put that code on every
- * store. These run the real script: on this checkout, and on a small build
- * that each test breaks in one way.
+ * One whose version isn't the tag's would be offered under the wrong number,
+ * or not at all. One without
+ * the update checker's library would cost a store every later update, one with
+ * part of it missing could cost it wp-admin, and one with a library nobody
+ * read would put that code on every store. These run the real script: on this
+ * checkout, and on a small build that each test breaks in one way.
  */
 class ReleaseCheckTest extends KunakiTestCase {
 
+	use BuildsPluginFolders;
+
 	const SCRIPT = '.github/scripts/check-release-zip.php';
 
-	const PACKAGE = 'yahnis-elsts/plugin-update-checker';
-
-	/** @var string[] Folders to delete afterwards. */
-	private $builds = array();
-
 	protected function tear_down() {
-		foreach ( $this->builds as $build ) {
-			$this->delete_folder( $build );
-		}
-		$this->builds = array();
+		$this->delete_builds();
 		parent::tear_down();
 	}
 
@@ -36,7 +32,8 @@ class ReleaseCheckTest extends KunakiTestCase {
 	public function test_this_checkout_passes() {
 		// The early warning. Composer installs whatever the "6.0" tag points to
 		// today. If that is no longer the commit that was read and tested, this
-		// fails in a pull request instead of at the next release.
+		// fails in a pull request instead of at the next release. So do a
+		// version header and a KUNAKI_WC_VERSION that have come apart.
 		list( $status, $output ) = $this->check( $this->root() );
 
 		$this->assertSame( 0, $status, $output );
@@ -50,7 +47,100 @@ class ReleaseCheckTest extends KunakiTestCase {
 		$this->assertStringContainsString( 'Release check passed', $output );
 	}
 
-	// ── What is refused ────────────────────────────────────────────────
+	/**
+	 * @dataProvider tags_for_this_version
+	 */
+	public function test_a_complete_build_passes_under_the_tag_for_its_version( $prefix ) {
+		$tag = $prefix . $this->version();
+
+		list( $status, $output ) = $this->check( $this->build(), $tag );
+
+		$this->assertSame( 0, $status, $output );
+		$this->assertStringContainsString( 'the version numbers agree with the tag ' . $tag, $output );
+	}
+
+	public function tags_for_this_version() {
+		// The release workflow runs for both.
+		return array(
+			'with a v'  => array( 'v' ),
+			'without'   => array( '' ),
+		);
+	}
+
+	public function test_a_build_without_what_the_release_leaves_out_of_the_library_passes() {
+		// The release build leaves every composer.json out, the library's too.
+		// Only the library's PHP is compared, so that isn't mistaken for damage.
+		$build = $this->build();
+		unlink( $this->library_in( $build ) . '/composer.json' );
+
+		list( $status, $output ) = $this->check( $build );
+
+		$this->assertSame( 0, $status, $output );
+	}
+
+	// ── The version has to be the tag's ────────────────────────────────
+	//
+	// The update checker reads the new version from the plugin's header as it
+	// is at the tag, and from the tag's name only when it can't fetch that
+	// file. A tag pushed without the version bump would be built and
+	// published, and a store would not be offered it, or be offered it again
+	// after every install.
+
+	public function test_a_tag_pushed_without_the_version_bump_is_refused() {
+		$this->assert_refused(
+			$this->build(),
+			'the tag is v99.0.0, and kunaki-woocommerce.php says Version: ' . $this->version() . '.',
+			'v99.0.0'
+		);
+	}
+
+	public function test_a_version_ahead_of_its_tag_is_refused() {
+		// Stores would be offered it as 99.0.0, in a ZIP named after the tag.
+		$build = $this->build();
+		$this->set_versions( $build, '99.0.0', '99.0.0' );
+
+		$this->assert_refused( $build, 'says Version: 99.0.0', 'v' . $this->version() );
+	}
+
+	public function test_a_tag_that_only_starts_like_the_version_is_refused() {
+		$this->assert_refused( $this->build(), 'the tag is v' . $this->version() . '.1', 'v' . $this->version() . '.1' );
+	}
+
+	public function test_an_empty_tag_is_refused() {
+		// The workflow hands over "$TAG". Unset, that must not read as "no tag to compare".
+		$this->assert_refused( $this->build(), 'the tag is empty', '' );
+	}
+
+	/**
+	 * @dataProvider with_and_without_a_tag
+	 */
+	public function test_a_header_and_a_constant_that_disagree_are_refused( $tagged ) {
+		// Without a tag too: that is how a pull request finds out.
+		$build = $this->build();
+		$this->set_versions( $build, '99.0.0', $this->version() );
+
+		$this->assert_refused(
+			$build,
+			'says Version: 99.0.0 in its header and \'' . $this->version() . '\' in KUNAKI_WC_VERSION',
+			$tagged ? 'v99.0.0' : null
+		);
+	}
+
+	public function with_and_without_a_tag() {
+		return array(
+			'at a release'      => array( true ),
+			'in a pull request' => array( false ),
+		);
+	}
+
+	public function test_a_build_without_the_main_plugin_file_is_refused() {
+		$build = $this->build();
+		unlink( $build . '/kunaki-woocommerce.php' );
+
+		$this->assert_refused( $build, 'kunaki-woocommerce.php is missing, or has no Version header' );
+	}
+
+	// ── The update checker and its library have to be there, whole ─────
 
 	public function test_a_build_without_the_updater_is_refused() {
 		$build = $this->build();
@@ -68,34 +158,43 @@ class ReleaseCheckTest extends KunakiTestCase {
 		$this->assert_refused( $build, Kunaki_Updater::LIBRARY . ' is missing' );
 	}
 
-	public function test_a_build_whose_library_lacks_the_classes_the_plugin_builds_is_refused() {
-		// A library of another version, say: its entry file loads, and the two
-		// classes the plugin builds the checker with aren't there.
-		$build = $this->build();
-		file_put_contents( $build . '/' . Kunaki_Updater::LIBRARY, "<?php\n" );
-
-		$this->assert_refused( $build, ltrim( Kunaki_Updater::API, '\\' ) . ', which the plugin builds the update checker with' );
-	}
-
-	public function test_a_build_without_the_checker_class_is_refused() {
-		// The other of the two classes: the API class alone loading isn't enough.
-		$file  = substr( ( new \ReflectionClass( Kunaki_Updater::CHECKER ) )->getFileName(), strlen( $this->root() ) );
-		$build = $this->build();
-		unlink( $build . $file );
-
-		$this->assert_refused( $build, ltrim( Kunaki_Updater::CHECKER, '\\' ) . ', which the plugin builds the update checker with' );
-	}
-
-	public function test_a_build_with_part_of_the_library_missing_is_refused() {
+	/**
+	 * @dataProvider files_of_the_library
+	 */
+	public function test_a_build_with_any_file_of_the_library_missing_is_refused( $file ) {
 		// What a build that leaves out some of the library's files would be.
-		// On a store that stops the update checker, or on older PHP the site.
-		$parent = ( new \ReflectionClass( Kunaki_Updater::API ) )->getParentClass();
-		$file   = substr( $parent->getFileName(), strlen( $this->root() ) );
-		$build  = $this->build();
-		unlink( $build . $file );
+		// The plugin loads what the checker is built from, and notices that
+		// much on its own. The rest is only asked for later, on a store.
+		$build = $this->build();
+		$this->assertFileExists( $this->library_in( $build ) . '/' . $file );
+		unlink( $this->library_in( $build ) . '/' . $file );
 
-		$this->assert_refused( $build, 'part of the library is missing from the vendor folder' );
-		$this->assert_refused( $build, $parent->getShortName() );
+		$this->assert_refused( $build, 'is not the one Composer installed: ' . $file . ' is missing' );
+	}
+
+	public function files_of_the_library() {
+		return array(
+			'the checker\'s own class'            => array( 'Puc/v6p0/Vcs/PluginUpdateChecker.php' ),
+			'a class the checker inherits from'  => array( 'Puc/v6p0/UpdateChecker.php' ),
+			'a class the checker builds'         => array( 'Puc/v6p0/StateStore.php' ),
+			'a class only a check asks for'      => array( 'Puc/v6p0/Plugin/Update.php' ),
+			'a class only release notes ask for' => array( 'vendor/Parsedown.php' ),
+			'the loader behind the entry file'   => array( 'load-v6p0.php' ),
+		);
+	}
+
+	public function test_a_build_with_a_file_of_the_library_changed_is_refused() {
+		$build = $this->build();
+		file_put_contents( $this->library_in( $build ) . '/Puc/v6p0/Scheduler.php', "\n// Changed.\n", FILE_APPEND );
+
+		$this->assert_refused( $build, 'Puc/v6p0/Scheduler.php has been changed' );
+	}
+
+	public function test_a_build_with_code_the_installed_library_lacks_is_refused() {
+		$build = $this->build();
+		file_put_contents( $this->library_in( $build ) . '/Puc/v6p0/Extra.php', "<?php\n" );
+
+		$this->assert_refused( $build, 'Puc/v6p0/Extra.php is not part of the installed library' );
 	}
 
 	public function test_a_build_with_another_commit_of_the_library_is_refused() {
@@ -117,24 +216,24 @@ class ReleaseCheckTest extends KunakiTestCase {
 	//
 	// The check runs in the release job, which may write to the repository,
 	// and it is the check's own process that says pass or fail. A library
-	// loaded before its commit was compared could say "pass" itself.
+	// loaded before it was compared could say "pass" itself.
+
+	public function test_a_library_s_code_can_end_the_process_that_loads_it_as_a_pass() {
+		// What the three tests below keep from happening inside the check,
+		// shown by loading the same library the way the check does.
+		$build = $this->build();
+		$this->make_the_library_end_the_check_as_a_pass( $build );
+
+		$this->assertSame( array( 0, 'the library ran' ), $this->load_in_a_new_process( $build ) );
+	}
 
 	public function test_a_library_at_another_commit_is_refused_before_any_of_it_runs() {
-		// What a library's code can do once it is loaded, shown on the commit
-		// that was read: it ends the check as a pass.
-		$read = $this->build();
-		$this->make_the_library_end_the_check_as_a_pass( $read );
-		list( $status, $output ) = $this->check( $read );
-		$this->assertSame( 0, $status, $output );
-		$this->assertStringContainsString( 'the library ran', $output );
+		$other = str_repeat( 'b', 40 );
+		$build = $this->build( $other );
+		$this->make_the_library_end_the_check_as_a_pass( $build );
 
-		// The same library at any other commit doesn't get that far.
-		$other  = str_repeat( 'b', 40 );
-		$unread = $this->build( $other );
-		$this->make_the_library_end_the_check_as_a_pass( $unread );
-
-		$this->assert_refused( $unread, 'is at commit ' . $other );
-		$this->assertStringNotContainsString( 'the library ran', $this->check( $unread )[1] );
+		$this->assert_refused( $build, 'is at commit ' . $other );
+		$this->assertStringNotContainsString( 'the library ran', $this->check( $build )[1] );
 	}
 
 	public function test_a_library_at_an_unknown_commit_is_refused_before_any_of_it_runs() {
@@ -143,6 +242,15 @@ class ReleaseCheckTest extends KunakiTestCase {
 		$this->make_the_library_end_the_check_as_a_pass( $build );
 
 		$this->assert_refused( $build, 'does not say which commit' );
+		$this->assertStringNotContainsString( 'the library ran', $this->check( $build )[1] );
+	}
+
+	public function test_a_library_that_was_changed_is_refused_before_any_of_it_runs() {
+		// Composer's record names the commit that was read, and the code isn't that commit's.
+		$build = $this->build();
+		$this->make_the_library_end_the_check_as_a_pass( $build );
+
+		$this->assert_refused( $build, basename( Kunaki_Updater::LIBRARY ) . ' has been changed' );
 		$this->assertStringNotContainsString( 'the library ran', $this->check( $build )[1] );
 	}
 
@@ -176,6 +284,16 @@ class ReleaseCheckTest extends KunakiTestCase {
 		$this->assert_refused( $build, 'the plugin does not find its library' );
 	}
 
+	public function test_a_build_whose_plugin_turns_its_own_library_down_is_refused() {
+		// The plugin asks the library for a part it doesn't have: a name in
+		// Kunaki_Updater::PARTS that the library has dropped or renamed. On
+		// every store the update checker would say it could not start.
+		$build = $this->build();
+		$this->replace_the_plugin_s_loader( $build, 'throw new \RuntimeException( "part of its library is missing: Some\\\\Part" );' );
+
+		$this->assert_refused( $build, 'the plugin could not load its library, so on a store the update checker would not start: part of its library is missing: Some\\Part' );
+	}
+
 	public function test_a_folder_that_is_not_there_is_refused() {
 		// An unzip that failed quietly must not read as "nothing wrong".
 		$this->assert_refused( sys_get_temp_dir() . '/kunaki-no-such-build', 'give the unzipped plugin folder' );
@@ -193,8 +311,9 @@ class ReleaseCheckTest extends KunakiTestCase {
 
 		$built     = strpos( $workflow, 'zip -r "$GITHUB_WORKSPACE/kunaki-woocommerce-${TAG}.zip"' );
 		$unzipped  = strpos( $workflow, 'unzip -q "kunaki-woocommerce-${TAG}.zip" -d "$CHECK_DIR"' );
-		// To the end of the line: nothing after it (an "|| true", say) may swallow a failure.
-		$checked   = strpos( $workflow, 'php ' . self::SCRIPT . ' "$CHECK_DIR/kunaki-woocommerce"' . "\n" );
+		// With the tag, or the version is never compared with it. And to the
+		// end of the line: nothing after it (an "|| true", say) may swallow a failure.
+		$checked   = strpos( $workflow, 'php ' . self::SCRIPT . ' "$CHECK_DIR/kunaki-woocommerce" "$TAG"' . "\n" );
 		$published = strpos( $workflow, 'gh release create' );
 
 		$this->assertNotFalse( $built );
@@ -209,62 +328,45 @@ class ReleaseCheckTest extends KunakiTestCase {
 
 	// ── Helpers ────────────────────────────────────────────────────────
 
-	private function root() {
-		return dirname( __DIR__, 2 );
-	}
-
 	/**
 	 * Run the check as the release workflow does.
 	 *
+	 * @param string      $dir The plugin folder.
+	 * @param string|null $tag The tag to hand over, or null to hand over none, as the run on the checkout does.
 	 * @return array{0: int, 1: string} Exit status and everything it printed.
 	 */
-	private function check( $dir ) {
-		$command = escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( $this->root() . '/' . self::SCRIPT ) . ' ' . escapeshellarg( $dir ) . ' 2>&1';
+	private function check( $dir, $tag = null ) {
+		$command = escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( $this->root() . '/' . self::SCRIPT ) . ' ' . escapeshellarg( $dir )
+			. ( null === $tag ? '' : ' ' . escapeshellarg( $tag ) ) . ' 2>&1';
 		exec( $command, $lines, $status );
 
 		return array( $status, implode( "\n", $lines ) );
 	}
 
-	private function assert_refused( $dir, $reason ) {
-		list( $status, $output ) = $this->check( $dir );
+	private function assert_refused( $dir, $reason, $tag = null ) {
+		list( $status, $output ) = $this->check( $dir, $tag );
 
 		$this->assertSame( 1, $status, $output );
 		$this->assertStringContainsString( 'Release check failed', $output );
 		$this->assertStringContainsString( $reason, $output );
 	}
 
-	/**
-	 * A plugin folder with the parts the check looks at, as the release ZIP
-	 * has them: the updater, the library, and Composer's record of the commit.
-	 *
-	 * @param string|null $commit The library commit to record. Defaults to the pinned one.
-	 */
-	private function build( $commit = null ) {
-		$build = sys_get_temp_dir() . '/kunaki-release-check-' . uniqid( '', true );
-		$this->builds[] = $build;
+	/** The version this checkout's main plugin file carries. */
+	private function version() {
+		preg_match( '/^ \* Version:\s*(\S+)$/m', (string) file_get_contents( $this->root() . '/kunaki-woocommerce.php' ), $match );
 
-		mkdir( $build . '/includes', 0777, true );
-		copy( $this->root() . '/includes/class-kunaki-updater.php', $build . '/includes/class-kunaki-updater.php' );
+		return $match[1] ?? '';
+	}
 
-		$library = dirname( Kunaki_Updater::LIBRARY );
-		$this->copy_folder( $this->root() . '/' . $library, $build . '/' . $library );
+	/** Give a build's main plugin file these two version numbers. */
+	private function set_versions( $build, $header, $constant ) {
+		$file   = $build . '/kunaki-woocommerce.php';
+		$source = (string) file_get_contents( $file );
+		$source = preg_replace( '/^( \* Version:\s*)\S+$/m', '${1}' . $header, $source, 1, $headers );
+		$source = preg_replace( '/^(define\( \'KUNAKI_WC_VERSION\', \')[^\']*/m', '${1}' . $constant, $source, 1, $constants );
+		$this->assertSame( array( 1, 1 ), array( $headers, $constants ), 'The main plugin file no longer holds its version the way these tests rewrite it.' );
 
-		mkdir( $build . '/vendor/composer', 0777, true );
-		file_put_contents(
-			$build . '/vendor/composer/installed.json',
-			json_encode(
-				array(
-					'packages' => array(
-						array(
-							'name' => self::PACKAGE,
-							'dist' => array( 'reference' => null === $commit ? $this->pinned_commit() : $commit ),
-						),
-					),
-				)
-			)
-		);
-
-		return $build;
+		file_put_contents( $file, $source );
 	}
 
 	/**
@@ -288,47 +390,5 @@ class ReleaseCheckTest extends KunakiTestCase {
 			. "\tconst CHECKER = " . var_export( Kunaki_Updater::CHECKER, true ) . ";\n"
 			. "\tpublic static function load_library( \$plugin_file ) {\n\t\t" . $body . "\n\t}\n}\n"
 		);
-	}
-
-	private function pinned_commit() {
-		$script = (string) file_get_contents( $this->root() . '/' . self::SCRIPT );
-		preg_match( "/^const KUNAKI_WC_LIBRARY_COMMIT = '([^']*)';$/m", $script, $match );
-
-		return $match[1] ?? '';
-	}
-
-	private function copy_folder( $from, $to ) {
-		mkdir( $to, 0777, true );
-		$files = new \RecursiveIteratorIterator(
-			new \RecursiveDirectoryIterator( $from, \FilesystemIterator::SKIP_DOTS ),
-			\RecursiveIteratorIterator::SELF_FIRST
-		);
-		foreach ( $files as $file ) {
-			$target = $to . '/' . $files->getSubPathname();
-			if ( $file->isDir() ) {
-				mkdir( $target );
-			} else {
-				copy( $file->getPathname(), $target );
-			}
-		}
-	}
-
-	private function delete_folder( $dir ) {
-		if ( ! is_dir( $dir ) ) {
-			return;
-		}
-		$files = new \RecursiveIteratorIterator(
-			new \RecursiveDirectoryIterator( $dir, \FilesystemIterator::SKIP_DOTS ),
-			\RecursiveIteratorIterator::CHILD_FIRST
-		);
-		foreach ( $files as $file ) {
-			// A link is removed, never followed.
-			if ( $file->isDir() && ! $file->isLink() ) {
-				rmdir( $file->getPathname() );
-			} else {
-				unlink( $file->getPathname() );
-			}
-		}
-		rmdir( $dir );
 	}
 }
