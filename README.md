@@ -275,7 +275,7 @@ The test suite runs entirely outside WordPress. No WordPress installation, no da
 
 This isolation strategy means tests execute in seconds, run in CI without infrastructure, and validate plugin logic without conflating it with WordPress behavior.
 
-619 unit tests cover:
+629 unit tests cover:
 
 | Area | What's Validated |
 |------|-----------------|
@@ -298,6 +298,7 @@ This isolation strategy means tests execute in seconds, run in CI without infras
 | Bootstrap | Shipping method registration, hook registration, singleton orchestrator, admin asset loading per screen |
 | Uninstall | Order history, product links and the record of when the plugin was inactive kept by default, locks, cached rates and what the update checker stored always removed, all data removed when the store opts in |
 | Updater | Pointing the update library at this repository, offering only a release that carries the built ZIP (never a source archive, a tag or a branch), a ZIP name that matches what the release workflow builds, doing nothing when the library is missing, switching the checker off if it can't be fully set up, that the installed library is the pinned version and has what the plugin calls, and that the main file starts it whether or not WooCommerce is active |
+| Release Check | The check a release ZIP has to pass before it is published: refused without the updater file, without the update library (what `git archive` or a build that leaves `vendor/` out would produce), with a library that lacks what the plugin calls, or with the library at any commit but the one that was read and tested; that the library Composer installs today is that commit; and that the release workflow runs the check on the ZIP it built, before publishing it |
 | Encryption | AES-256-GCM round-trip, invalid/corrupt input handling, salt rotation detection, and that listeners are told once and can't break reading the password |
 
 ```bash

@@ -1,0 +1,227 @@
+<?php
+
+namespace Kunaki\Tests\Unit;
+
+use Kunaki_Updater;
+
+/**
+ * The check a release has to pass before it is published
+ * (.github/scripts/check-release-zip.php).
+ *
+ * From 1.5.0 on, the newest release ZIP is offered to every store as an update.
+ * One without the update checker's library would cost a store every later
+ * update, and one with a library nobody read would put that code on every
+ * store. These run the real script: on this checkout, and on a small build
+ * that each test breaks in one way.
+ */
+class ReleaseCheckTest extends KunakiTestCase {
+
+	const SCRIPT = '.github/scripts/check-release-zip.php';
+
+	const PACKAGE = 'yahnis-elsts/plugin-update-checker';
+
+	/** @var string[] Folders to delete afterwards. */
+	private $builds = array();
+
+	protected function tear_down() {
+		foreach ( $this->builds as $build ) {
+			$this->delete_folder( $build );
+		}
+		$this->builds = array();
+		parent::tear_down();
+	}
+
+	// ── What passes ────────────────────────────────────────────────────
+
+	public function test_this_checkout_passes() {
+		// The early warning. Composer installs whatever the "6.0" tag points to
+		// today. If that is no longer the commit that was read and tested, this
+		// fails in a pull request instead of at the next release.
+		list( $status, $output ) = $this->check( $this->root() );
+
+		$this->assertSame( 0, $status, $output );
+	}
+
+	public function test_a_complete_build_passes() {
+		// The control: each test below breaks this same build in one way.
+		list( $status, $output ) = $this->check( $this->build() );
+
+		$this->assertSame( 0, $status, $output );
+		$this->assertStringContainsString( 'Release check passed', $output );
+	}
+
+	// ── What is refused ────────────────────────────────────────────────
+
+	public function test_a_build_without_the_updater_is_refused() {
+		$build = $this->build();
+		unlink( $build . '/includes/class-kunaki-updater.php' );
+
+		$this->assert_refused( $build, 'includes/class-kunaki-updater.php is missing' );
+	}
+
+	public function test_a_build_without_the_vendor_folder_is_refused() {
+		// What `git archive` builds, or an rsync that leaves vendor out. The
+		// ZIP's name would still match, so every store would be offered it.
+		$build = $this->build();
+		$this->delete_folder( $build . '/vendor' );
+
+		$this->assert_refused( $build, Kunaki_Updater::LIBRARY . ' is missing' );
+	}
+
+	public function test_a_build_whose_library_lacks_the_factory_is_refused() {
+		// A library of another major version, say: its entry file loads, and
+		// the class the plugin builds the checker with isn't there.
+		$build = $this->build();
+		file_put_contents( $build . '/' . Kunaki_Updater::LIBRARY, "<?php\n" );
+
+		$this->assert_refused( $build, 'buildUpdateChecker(), which the plugin calls' );
+	}
+
+	public function test_a_build_with_another_commit_of_the_library_is_refused() {
+		// The tag was moved, or the version was changed and the new one not read.
+		$other = str_repeat( 'a', 40 );
+		$build = $this->build( $other );
+
+		$this->assert_refused( $build, 'is at commit ' . $other . ', not ' . $this->pinned_commit() );
+	}
+
+	public function test_a_build_that_does_not_say_which_commit_it_holds_is_refused() {
+		$build = $this->build();
+		unlink( $build . '/vendor/composer/installed.json' );
+
+		$this->assert_refused( $build, 'does not say which commit' );
+	}
+
+	public function test_a_folder_that_is_not_there_is_refused() {
+		// An unzip that failed quietly must not read as "nothing wrong".
+		$this->assert_refused( sys_get_temp_dir() . '/kunaki-no-such-build', 'give the unzipped plugin folder' );
+	}
+
+	// ── The pin, and that the release runs the check ───────────────────
+
+	public function test_the_pinned_commit_is_a_full_commit_id() {
+		// Composer records all 40 characters, so a short one would never match.
+		$this->assertMatchesRegularExpression( '/^[0-9a-f]{40}$/', $this->pinned_commit() );
+	}
+
+	public function test_the_release_workflow_checks_the_zip_it_built_before_publishing_it() {
+		$workflow = (string) file_get_contents( $this->root() . '/.github/workflows/release.yml' );
+
+		$built     = strpos( $workflow, 'zip -r "$GITHUB_WORKSPACE/kunaki-woocommerce-${TAG}.zip"' );
+		$unzipped  = strpos( $workflow, 'unzip -q "kunaki-woocommerce-${TAG}.zip" -d "$CHECK_DIR"' );
+		// To the end of the line: nothing after it (an "|| true", say) may swallow a failure.
+		$checked   = strpos( $workflow, 'php ' . self::SCRIPT . ' "$CHECK_DIR/kunaki-woocommerce"' . "\n" );
+		$published = strpos( $workflow, 'gh release create' );
+
+		$this->assertNotFalse( $built );
+		$this->assertNotFalse( $unzipped, 'The check must run on the ZIP itself, not on the checkout it was built from.' );
+		$this->assertNotFalse( $checked );
+		$this->assertNotFalse( $published );
+		$this->assertLessThan( $unzipped, $built );
+		$this->assertLessThan( $checked, $unzipped );
+		$this->assertLessThan( $published, $checked, 'A release that is already published has already been offered to stores.' );
+		$this->assertStringNotContainsString( 'continue-on-error', $workflow, 'A failed check has to stop the release.' );
+	}
+
+	// ── Helpers ────────────────────────────────────────────────────────
+
+	private function root() {
+		return dirname( __DIR__, 2 );
+	}
+
+	/**
+	 * Run the check as the release workflow does.
+	 *
+	 * @return array{0: int, 1: string} Exit status and everything it printed.
+	 */
+	private function check( $dir ) {
+		$command = escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( $this->root() . '/' . self::SCRIPT ) . ' ' . escapeshellarg( $dir ) . ' 2>&1';
+		exec( $command, $lines, $status );
+
+		return array( $status, implode( "\n", $lines ) );
+	}
+
+	private function assert_refused( $dir, $reason ) {
+		list( $status, $output ) = $this->check( $dir );
+
+		$this->assertSame( 1, $status, $output );
+		$this->assertStringContainsString( 'Release check failed', $output );
+		$this->assertStringContainsString( $reason, $output );
+	}
+
+	/**
+	 * A plugin folder with the parts the check looks at, as the release ZIP
+	 * has them: the updater, the library, and Composer's record of the commit.
+	 *
+	 * @param string|null $commit The library commit to record. Defaults to the pinned one.
+	 */
+	private function build( $commit = null ) {
+		$build = sys_get_temp_dir() . '/kunaki-release-check-' . uniqid( '', true );
+		$this->builds[] = $build;
+
+		mkdir( $build . '/includes', 0777, true );
+		copy( $this->root() . '/includes/class-kunaki-updater.php', $build . '/includes/class-kunaki-updater.php' );
+
+		$library = dirname( Kunaki_Updater::LIBRARY );
+		$this->copy_folder( $this->root() . '/' . $library, $build . '/' . $library );
+
+		mkdir( $build . '/vendor/composer', 0777, true );
+		file_put_contents(
+			$build . '/vendor/composer/installed.json',
+			json_encode(
+				array(
+					'packages' => array(
+						array(
+							'name' => self::PACKAGE,
+							'dist' => array( 'reference' => null === $commit ? $this->pinned_commit() : $commit ),
+						),
+					),
+				)
+			)
+		);
+
+		return $build;
+	}
+
+	private function pinned_commit() {
+		$script = (string) file_get_contents( $this->root() . '/' . self::SCRIPT );
+		preg_match( "/^const KUNAKI_WC_LIBRARY_COMMIT = '([^']*)';$/m", $script, $match );
+
+		return $match[1] ?? '';
+	}
+
+	private function copy_folder( $from, $to ) {
+		mkdir( $to, 0777, true );
+		$files = new \RecursiveIteratorIterator(
+			new \RecursiveDirectoryIterator( $from, \FilesystemIterator::SKIP_DOTS ),
+			\RecursiveIteratorIterator::SELF_FIRST
+		);
+		foreach ( $files as $file ) {
+			$target = $to . '/' . $files->getSubPathname();
+			if ( $file->isDir() ) {
+				mkdir( $target );
+			} else {
+				copy( $file->getPathname(), $target );
+			}
+		}
+	}
+
+	private function delete_folder( $dir ) {
+		if ( ! is_dir( $dir ) ) {
+			return;
+		}
+		$files = new \RecursiveIteratorIterator(
+			new \RecursiveDirectoryIterator( $dir, \FilesystemIterator::SKIP_DOTS ),
+			\RecursiveIteratorIterator::CHILD_FIRST
+		);
+		foreach ( $files as $file ) {
+			// A link is removed, never followed.
+			if ( $file->isDir() && ! $file->isLink() ) {
+				rmdir( $file->getPathname() );
+			} else {
+				unlink( $file->getPathname() );
+			}
+		}
+		rmdir( $dir );
+	}
+}

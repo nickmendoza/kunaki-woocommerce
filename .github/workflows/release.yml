@@ -48,6 +48,17 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
 
+      # From 1.5.0 on, stores are offered this ZIP as an update. One without the
+      # update checker's library, or with a library that wasn't the one read and
+      # tested, stops here instead of being published.
+      - name: Check the ZIP before it is published
+        run: |
+          CHECK_DIR=$(mktemp -d)
+          unzip -q "kunaki-woocommerce-${TAG}.zip" -d "$CHECK_DIR"
+          php .github/scripts/check-release-zip.php "$CHECK_DIR/kunaki-woocommerce"
+        env:
+          TAG: ${{ github.ref_name }}
+
       - name: Create GitHub release
         run: gh release create "$TAG" "kunaki-woocommerce-${TAG}.zip" --generate-notes
         env:
