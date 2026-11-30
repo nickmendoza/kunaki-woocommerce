@@ -59,26 +59,19 @@ class Kunaki_Updater {
 	 * the files on the store's own disk, which the plugin's other files are no
 	 * safer from.
 	 *
-	 * @param string        $plugin_file Full path of the main plugin file.
-	 * @param string[]|null $classes     The API class and the checker class to build. Only passed by tests.
+	 * @param string $plugin_file Full path of the main plugin file.
 	 * @return bool Whether the update checker is running.
 	 */
-	public static function init( $plugin_file, $classes = null ) {
+	public static function init( $plugin_file ) {
 		try {
+			// static, not self: the unit tests put stand-ins in the library's place.
+			$classes = static::load_library( $plugin_file );
 			if ( null === $classes ) {
-				$library = dirname( $plugin_file ) . '/' . self::LIBRARY;
-				if ( ! is_readable( $library ) ) {
-					// A git clone, or GitHub's "Source code" archive: neither has
-					// the vendor folder the release ZIP is built with. The plugin
-					// works as usual and simply shows no update notices.
-					self::explain_on_plugins_page( $plugin_file, null );
-					return false;
-				}
-
-				// This file, not vendor/autoload.php. In a development checkout
-				// Composer's autoloader would also load the test libraries.
-				require_once $library;
-				$classes = array( self::API, self::CHECKER );
+				// A git clone, or GitHub's "Source code" archive: neither has
+				// the vendor folder the release ZIP is built with. The plugin
+				// works as usual and simply shows no update notices.
+				self::explain_on_plugins_page( $plugin_file, null );
+				return false;
 			}
 			list( $api_class, $checker_class ) = $classes;
 
@@ -121,6 +114,32 @@ class Kunaki_Updater {
 
 			return false;
 		}
+	}
+
+	/**
+	 * Find the library beside the plugin and load it.
+	 *
+	 * Apart from init() so that the release workflow's check
+	 * (.github/scripts/check-release-zip.php) loads the library through this
+	 * same code: on every pull request, and on the ZIP it is about to publish.
+	 * A plugin that has stopped finding or loading its library fails there,
+	 * not on a store. That check runs without WordPress, so nothing in here
+	 * may call WordPress.
+	 *
+	 * @param string $plugin_file Full path of the main plugin file.
+	 * @return string[]|null The API class and the checker class to build, in that order, or null when the library isn't there.
+	 */
+	public static function load_library( $plugin_file ) {
+		$library = dirname( $plugin_file ) . '/' . self::LIBRARY;
+		if ( ! is_readable( $library ) ) {
+			return null;
+		}
+
+		// This file, not vendor/autoload.php. In a development checkout
+		// Composer's autoloader would also load the test libraries.
+		require_once $library;
+
+		return array( self::API, self::CHECKER );
 	}
 
 	/**

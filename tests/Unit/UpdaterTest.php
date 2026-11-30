@@ -9,9 +9,10 @@ use Kunaki_Updater;
 /**
  * Update notices from GitHub releases.
  *
- * The library itself needs WordPress, so these tests hand Kunaki_Updater
- * stand-ins for its two classes and check what they are told to do. The
- * real-install checks (tests/e2e) run the real library against a faked GitHub.
+ * The library itself needs WordPress, so these tests run Kunaki_Updater with
+ * stand-ins where its two classes would be loaded (UpdaterWithStandIns, at the
+ * end of this file) and check what they are told to do. The real-install
+ * checks (tests/e2e) run the real library against a faked GitHub.
  */
 class UpdaterTest extends KunakiTestCase {
 
@@ -26,6 +27,8 @@ class UpdaterTest extends KunakiTestCase {
 		FakeVcsApi::$built         = array();
 		FakeUpdateChecker::$fails  = false;
 		FakeUpdateChecker::$built  = array();
+
+		UpdaterWithStandIns::$looked_beside = array();
 
 		Functions\when( 'wp_normalize_path' )->alias( function ( $path ) {
 			return str_replace( '\\', '/', $path );
@@ -51,7 +54,7 @@ class UpdaterTest extends KunakiTestCase {
 
 	public function test_the_plugin_file_is_given_the_way_the_library_s_factory_gave_it() {
 		// The factory normalized the path. The checker is built without it now.
-		$this->assertTrue( Kunaki_Updater::init( 'C:\\www\\plugins\\kunaki-woocommerce\\kunaki-woocommerce.php', $this->fakes() ) );
+		$this->assertTrue( UpdaterWithStandIns::init( 'C:\\www\\plugins\\kunaki-woocommerce\\kunaki-woocommerce.php' ) );
 
 		$this->assertSame( 'C:/www/plugins/kunaki-woocommerce/kunaki-woocommerce.php', FakeUpdateChecker::$built[0]['plugin_file'] );
 	}
@@ -127,6 +130,34 @@ class UpdaterTest extends KunakiTestCase {
 		$this->assertSame( 1, preg_match( Kunaki_Updater::ZIP_PATTERN, str_replace( '${TAG}', 'v9.9.9', 'kunaki-woocommerce-${TAG}.zip' ) ) );
 		// The ZIP is built with the library in it.
 		$this->assertStringContainsString( 'composer install --no-dev', $workflow );
+	}
+
+	// ── Finding and loading the library ────────────────────────────────
+	//
+	// Every test above went the way a store goes: init() asks load_library()
+	// for the two classes and builds what it hands back. These are about the
+	// real load_library().
+
+	public function test_the_library_is_looked_for_beside_the_plugin_file_it_was_given() {
+		$this->start();
+
+		$this->assertSame( array( self::PLUGIN_FILE ), UpdaterWithStandIns::$looked_beside );
+	}
+
+	public function test_the_library_in_this_checkout_is_found_and_its_two_classes_named_api_first() {
+		// init() builds the first with the repository, and the second with the first.
+		//
+		// What this can't show is that the library gets loaded: Composer has
+		// already loaded it for these tests. ReleaseCheckTest shows that, by
+		// running this same method where nothing else has.
+		$this->assertSame(
+			array( Kunaki_Updater::API, Kunaki_Updater::CHECKER ),
+			Kunaki_Updater::load_library( dirname( __DIR__, 2 ) . '/kunaki-woocommerce.php' )
+		);
+	}
+
+	public function test_a_folder_without_the_library_hands_back_nothing_to_build() {
+		$this->assertNull( Kunaki_Updater::load_library( sys_get_temp_dir() . '/kunaki-no-such-folder/kunaki-woocommerce.php' ) );
 	}
 
 	// ── When it can't start ────────────────────────────────────────────
@@ -330,11 +361,7 @@ class UpdaterTest extends KunakiTestCase {
 	// ── Helpers ────────────────────────────────────────────────────────
 
 	private function start() {
-		return Kunaki_Updater::init( self::PLUGIN_FILE, $this->fakes() );
-	}
-
-	private function fakes() {
-		return array( FakeVcsApi::class, FakeUpdateChecker::class );
+		return UpdaterWithStandIns::init( self::PLUGIN_FILE );
 	}
 
 	/** What the library records when it finds no release, tag or branch to offer. */
@@ -365,6 +392,22 @@ class UpdaterTest extends KunakiTestCase {
 			$names[] = $parameter->getName();
 		}
 		return $names;
+	}
+}
+
+/**
+ * Kunaki_Updater as a store runs it, except that loading the library hands
+ * back the two stand-ins below.
+ */
+class UpdaterWithStandIns extends Kunaki_Updater {
+
+	/** @var string[] The plugin files the library was looked for beside. */
+	public static $looked_beside = array();
+
+	public static function load_library( $plugin_file ) {
+		self::$looked_beside[] = $plugin_file;
+
+		return array( FakeVcsApi::class, FakeUpdateChecker::class );
 	}
 }
 

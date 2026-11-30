@@ -113,6 +113,69 @@ class ReleaseCheckTest extends KunakiTestCase {
 		$this->assert_refused( $build, 'does not say which commit' );
 	}
 
+	// ── A library that was not read is never run ───────────────────────
+	//
+	// The check runs in the release job, which may write to the repository,
+	// and it is the check's own process that says pass or fail. A library
+	// loaded before its commit was compared could say "pass" itself.
+
+	public function test_a_library_at_another_commit_is_refused_before_any_of_it_runs() {
+		// What a library's code can do once it is loaded, shown on the commit
+		// that was read: it ends the check as a pass.
+		$read = $this->build();
+		$this->make_the_library_end_the_check_as_a_pass( $read );
+		list( $status, $output ) = $this->check( $read );
+		$this->assertSame( 0, $status, $output );
+		$this->assertStringContainsString( 'the library ran', $output );
+
+		// The same library at any other commit doesn't get that far.
+		$other  = str_repeat( 'b', 40 );
+		$unread = $this->build( $other );
+		$this->make_the_library_end_the_check_as_a_pass( $unread );
+
+		$this->assert_refused( $unread, 'is at commit ' . $other );
+		$this->assertStringNotContainsString( 'the library ran', $this->check( $unread )[1] );
+	}
+
+	public function test_a_library_at_an_unknown_commit_is_refused_before_any_of_it_runs() {
+		$build = $this->build();
+		unlink( $build . '/vendor/composer/installed.json' );
+		$this->make_the_library_end_the_check_as_a_pass( $build );
+
+		$this->assert_refused( $build, 'does not say which commit' );
+		$this->assertStringNotContainsString( 'the library ran', $this->check( $build )[1] );
+	}
+
+	// ── The library is loaded the way the plugin loads it ──────────────
+	//
+	// The check doesn't load the library itself. It calls the method
+	// Kunaki_Updater::init() starts with, so a plugin that has stopped
+	// finding or loading its library is refused, not just a build that lacks
+	// it. Nothing but the real-install checks would notice otherwise.
+
+	public function test_a_build_whose_plugin_names_the_classes_without_loading_the_library_is_refused() {
+		// The control: this stand-in for the plugin's updater loads the library, and passes.
+		$build = $this->build();
+		$this->replace_the_plugin_s_loader( $build, 'require_once dirname( $plugin_file ) . "/" . self::LIBRARY; return array( self::API, self::CHECKER );' );
+		list( $status, $output ) = $this->check( $build );
+		$this->assertSame( 0, $status, $output );
+
+		// The library is all there, and on a store nothing would load it.
+		$build = $this->build();
+		$this->replace_the_plugin_s_loader( $build, 'return array( self::API, self::CHECKER );' );
+
+		$this->assert_refused( $build, ltrim( Kunaki_Updater::API, '\\' ) . ', which the plugin builds the update checker with' );
+	}
+
+	public function test_a_build_whose_plugin_does_not_find_its_library_is_refused() {
+		// Looking in the wrong folder, say. On a store that reads as a copy
+		// with no library: no update notices, ever.
+		$build = $this->build();
+		$this->replace_the_plugin_s_loader( $build, 'return null;' );
+
+		$this->assert_refused( $build, 'the plugin does not find its library' );
+	}
+
 	public function test_a_folder_that_is_not_there_is_refused() {
 		// An unzip that failed quietly must not read as "nothing wrong".
 		$this->assert_refused( sys_get_temp_dir() . '/kunaki-no-such-build', 'give the unzipped plugin folder' );
@@ -202,6 +265,29 @@ class ReleaseCheckTest extends KunakiTestCase {
 		);
 
 		return $build;
+	}
+
+	/**
+	 * Replace the library's entry file with one that prints a line and ends
+	 * the script with status 0, as hostile code loaded into the check could.
+	 */
+	private function make_the_library_end_the_check_as_a_pass( $build ) {
+		file_put_contents( $build . '/' . Kunaki_Updater::LIBRARY, "<?php\necho \"the library ran\\n\";\nexit( 0 );\n" );
+	}
+
+	/**
+	 * Replace the build's updater with a stand-in that has the same constants
+	 * and whose load_library() does only what the given PHP says.
+	 */
+	private function replace_the_plugin_s_loader( $build, $body ) {
+		file_put_contents(
+			$build . '/includes/class-kunaki-updater.php',
+			"<?php\nclass Kunaki_Updater {\n"
+			. "\tconst LIBRARY = " . var_export( Kunaki_Updater::LIBRARY, true ) . ";\n"
+			. "\tconst API     = " . var_export( Kunaki_Updater::API, true ) . ";\n"
+			. "\tconst CHECKER = " . var_export( Kunaki_Updater::CHECKER, true ) . ";\n"
+			. "\tpublic static function load_library( \$plugin_file ) {\n\t\t" . $body . "\n\t}\n}\n"
+		);
 	}
 
 	private function pinned_commit() {
