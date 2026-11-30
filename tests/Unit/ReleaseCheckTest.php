@@ -68,13 +68,34 @@ class ReleaseCheckTest extends KunakiTestCase {
 		$this->assert_refused( $build, Kunaki_Updater::LIBRARY . ' is missing' );
 	}
 
-	public function test_a_build_whose_library_lacks_the_factory_is_refused() {
-		// A library of another major version, say: its entry file loads, and
-		// the class the plugin builds the checker with isn't there.
+	public function test_a_build_whose_library_lacks_the_classes_the_plugin_builds_is_refused() {
+		// A library of another version, say: its entry file loads, and the two
+		// classes the plugin builds the checker with aren't there.
 		$build = $this->build();
 		file_put_contents( $build . '/' . Kunaki_Updater::LIBRARY, "<?php\n" );
 
-		$this->assert_refused( $build, 'buildUpdateChecker(), which the plugin calls' );
+		$this->assert_refused( $build, ltrim( Kunaki_Updater::API, '\\' ) . ', which the plugin builds the update checker with' );
+	}
+
+	public function test_a_build_without_the_checker_class_is_refused() {
+		// The other of the two classes: the API class alone loading isn't enough.
+		$file  = substr( ( new \ReflectionClass( Kunaki_Updater::CHECKER ) )->getFileName(), strlen( $this->root() ) );
+		$build = $this->build();
+		unlink( $build . $file );
+
+		$this->assert_refused( $build, ltrim( Kunaki_Updater::CHECKER, '\\' ) . ', which the plugin builds the update checker with' );
+	}
+
+	public function test_a_build_with_part_of_the_library_missing_is_refused() {
+		// What a build that leaves out some of the library's files would be.
+		// On a store that stops the update checker, or on older PHP the site.
+		$parent = ( new \ReflectionClass( Kunaki_Updater::API ) )->getParentClass();
+		$file   = substr( $parent->getFileName(), strlen( $this->root() ) );
+		$build  = $this->build();
+		unlink( $build . $file );
+
+		$this->assert_refused( $build, 'part of the library is missing from the vendor folder' );
+		$this->assert_refused( $build, $parent->getShortName() );
 	}
 
 	public function test_a_build_with_another_commit_of_the_library_is_refused() {

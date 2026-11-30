@@ -25,15 +25,6 @@ define( 'KUNAKI_WC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'KUNAKI_WC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
 define( 'KUNAKI_WC_PLUGIN_BASENAME', plugin_basename( __FILE__ ) );
 
-// Update notices in wp-admin, from GitHub releases. Started here, not with the
-// other classes, so an update is still offered while WooCommerce is inactive.
-// The file is optional: a build without it shows no update notices and is
-// otherwise the same.
-if ( is_readable( __DIR__ . '/includes/class-kunaki-updater.php' ) ) {
-	require_once __DIR__ . '/includes/class-kunaki-updater.php';
-	Kunaki_Updater::init( __FILE__ );
-}
-
 // Declare HPOS and cart/checkout blocks compatibility.
 add_action( 'before_woocommerce_init', function () {
 	if ( class_exists( \Automattic\WooCommerce\Utilities\FeaturesUtil::class ) ) {
@@ -249,3 +240,15 @@ register_deactivation_hook( __FILE__, function () {
 		as_unschedule_all_actions( Kunaki_Alerts::SEND_ACTION );
 	}
 } );
+
+// Update notices in wp-admin, from GitHub releases. Started here, not with the
+// other classes on plugins_loaded, so an update is still offered while
+// WooCommerce is inactive. And started last: the update library registers a
+// deactivation callback of its own, and callbacks run in the order they were
+// registered, so the one above still runs first.
+// The file is optional: a build without it shows no update notices and is
+// otherwise the same.
+if ( is_readable( __DIR__ . '/includes/class-kunaki-updater.php' ) ) {
+	require_once __DIR__ . '/includes/class-kunaki-updater.php';
+	Kunaki_Updater::init( __FILE__ );
+}

@@ -45,9 +45,20 @@ function kunaki_wc_release_problem( $dir ) {
 	if ( ! is_readable( $library ) ) {
 		return Kunaki_Updater::LIBRARY . ' is missing. A store that installed this build would never be offered another update. Was it built without "composer install --no-dev", or with the vendor folder left out?';
 	}
-	require $library;
-	if ( ! is_callable( array( Kunaki_Updater::FACTORY, 'buildUpdateChecker' ) ) ) {
-		return 'the library in the vendor folder has no ' . ltrim( Kunaki_Updater::FACTORY, '\\' ) . '::buildUpdateChecker(), which the plugin calls.';
+
+	// Loading the library and the two classes the plugin builds also loads what
+	// they are made of, from this build. On a store, a class that can't be
+	// loaded stops the update checker, and on older PHP a missing part of one
+	// stops the whole site.
+	try {
+		require $library;
+		foreach ( array( Kunaki_Updater::API, Kunaki_Updater::CHECKER ) as $class ) {
+			if ( ! class_exists( $class ) ) {
+				return 'the library in the vendor folder has no ' . ltrim( $class, '\\' ) . ', which the plugin builds the update checker with.';
+			}
+		}
+	} catch ( \Throwable $e ) {
+		return 'part of the library is missing from the vendor folder: ' . $e->getMessage();
 	}
 
 	// Composer's record of what it installed, which is in the build too.

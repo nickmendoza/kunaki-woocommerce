@@ -97,6 +97,7 @@ function register_deactivation_hook( string $file, $callback ): void {}
 function plugin_dir_path( string $file ): string { return __DIR__ . '/'; }
 function plugin_dir_url( string $file ): string { return ''; }
 function plugin_basename( string $file ): string { return ''; }
+function wp_normalize_path( string $path ): string { return $path; }
 function admin_url( string $path = '' ): string { return ''; }
 function current_user_can( string $capability, ...$args ): bool { return true; }
 function get_current_user_id(): int { return 1; }

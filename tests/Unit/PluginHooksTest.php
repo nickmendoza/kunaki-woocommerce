@@ -43,23 +43,31 @@ class PluginHooksTest extends KunakiTestCase {
 	public function test_the_update_checker_starts_whether_or_not_woocommerce_is_active() {
 		// A fix may be the very thing a store with WooCommerce switched off is
 		// waiting for, so this can't sit with the classes loaded on plugins_loaded.
-		$source = $this->source();
-		$start  = strpos( $source, 'Kunaki_Updater::init( __FILE__ );' );
-
-		$this->assertNotFalse( $start );
-		$this->assertLessThan( strpos( $source, 'function kunaki_wc_check_woocommerce()' ), $start );
-		$this->assertLessThan( strpos( $source, "add_action( 'plugins_loaded'" ), $start );
+		// At the start of a line means at the top level of the file: inside that
+		// callback, or any other block, it would be indented.
+		$this->assertSame( 1, preg_match( '/^if \( is_readable\( __DIR__ \. \'\/includes\/class-kunaki-updater\.php\' \) \) \{$/m', $this->source() ) );
+		$this->assertSame( 1, substr_count( $this->source(), 'Kunaki_Updater::init(' ) );
 	}
 
 	public function test_the_updater_file_is_optional() {
 		// A build without it (one for WordPress.org, say) must still load.
 		$this->assertStringContainsString(
-			"if ( is_readable( __DIR__ . '/includes/class-kunaki-updater.php' ) ) {\n"
+			"\nif ( is_readable( __DIR__ . '/includes/class-kunaki-updater.php' ) ) {\n"
 			. "\trequire_once __DIR__ . '/includes/class-kunaki-updater.php';\n"
 			. "\tKunaki_Updater::init( __FILE__ );\n"
 			. '}',
 			$this->source()
 		);
+	}
+
+	public function test_the_update_checker_starts_after_the_deactivation_hook_is_registered() {
+		// The update library registers a deactivation callback of its own as it
+		// starts, and WordPress runs callbacks in the order they were registered.
+		// Started any earlier, the library's would run before the start of the
+		// gap is recorded.
+		$source = $this->source();
+
+		$this->assertGreaterThan( strpos( $source, 'register_deactivation_hook(' ), strpos( $source, 'Kunaki_Updater::init( __FILE__ );' ) );
 	}
 
 	public function test_the_update_uri_header_names_the_repository_the_checker_asks() {
