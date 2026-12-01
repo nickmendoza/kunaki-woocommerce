@@ -470,6 +470,24 @@ class Kunaki_Order_Fulfillment {
 	}
 
 	/**
+	 * Whether another process holds the order's submission lock.
+	 *
+	 * An expired lock doesn't count: handle_order_processing() clears it and
+	 * takes the order.
+	 *
+	 * @param int $order_id WooCommerce order ID.
+	 * @return bool
+	 */
+	private static function submission_in_progress( $order_id ) {
+		global $wpdb;
+		$expiry = $wpdb->get_var( $wpdb->prepare(
+			"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+			'_kunaki_lock_' . $order_id
+		) );
+		return null !== $expiry && (int) $expiry >= time();
+	}
+
+	/**
 	 * Record a structured failure on the order.
 	 *
 	 * @param WC_Order $order         WooCommerce order.
@@ -802,8 +820,11 @@ class Kunaki_Order_Fulfillment {
 		) );
 
 		// Filter in PHP — HPOS NOT EXISTS meta queries can return false positives.
+		// The status is checked again for the fresh copy below: the order may
+		// have been cancelled since the batch loaded.
 		$needs_retry = function ( $order ) {
-			return 'yes' !== $order->get_meta( self::META_KUNAKI_SUBMITTED )
+			return 'processing' === $order->get_status()
+				&& 'yes' !== $order->get_meta( self::META_KUNAKI_SUBMITTED )
 				&& 'yes' !== $order->get_meta( self::META_FULFILLMENT_EXHAUSTED );
 		};
 		$orders = array_filter( $orders, $needs_retry );
@@ -826,6 +847,13 @@ class Kunaki_Order_Fulfillment {
 			// mark a sent order as needing attention.
 			$order = self::read_order_from_db( $order->get_id() );
 			if ( ! $order || ! $needs_retry( $order ) ) {
+				continue;
+			}
+
+			// A Retry is sending it right now. Its reset (retries, the exhausted
+			// flag) is saved, but not yet the result, so the order would look
+			// like one to hold. Next run decides on what the Retry left.
+			if ( self::submission_in_progress( $order->get_id() ) ) {
 				continue;
 			}
 
