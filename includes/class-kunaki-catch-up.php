@@ -160,6 +160,17 @@ class Kunaki_Catch_Up {
 	 * On a normal deactivation or activation the hook has already run in the
 	 * same request, and running the mark_* method again leaves the same state.
 	 *
+	 * Only the window is recorded. Queued submissions and alerts are left as
+	 * they are, unlike in the deactivation hook. A queued submission still
+	 * blocks the scan and is sent after reactivation, and one that failed
+	 * while the plugin was inactive is found by the scan. If held orders were
+	 * waiting to be looked at, they are reported again after reactivation,
+	 * as after any deactivation. If an alert about them was still queued,
+	 * that means two alerts, which is accepted.
+	 *
+	 * A network-activated copy on multisite is listed in active_sitewide_plugins,
+	 * which this doesn't watch.
+	 *
 	 * @param mixed $old Active plugins before the change.
 	 * @param mixed $new Active plugins after it.
 	 */
