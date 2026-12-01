@@ -445,6 +445,50 @@ case 'refund':
  t('refund: the retry cron sends nothing for it', !$log() && ''===$m($id,'_kunaki_submitted'), $log());
  t('refund: and takes it off the Failures page, with a note', !in_array($id,$listed(),true) && ''===$m($id,'_kunaki_fulfillment_error') && false!==strpos($notes($id),'Every Kunaki disc on this order has been refunded'), [$listed(),$notes($id)]);
  break;
+case 'retry_killed':
+ // A Retry whose process dies while it waits for Kunaki: killed with SIGKILL, like a worker the host stops, so no
+ // shutdown code runs. What it had saved by then is all that's left. The order must stay on the Failures page, held,
+ // and nothing may send it again automatically, because Kunaki may already have it.
+ // The catch-up scenarios leave a long break on record, which would hold the retrying order for a different reason.
+ // Put back afterwards: the uninstall checks need it.
+ $gap=get_option('kunaki_wc_catch_up_last_gap'); delete_option('kunaki_wc_catch_up_last_gap');
+ update_option('mock_kunaki_mode','ok'); delete_option('kunaki_wc_circuit_breaker');
+ foreach(wc_get_orders(['status'=>['processing'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ $fresh=function($id){ WC_Cache_Helper::invalidate_cache_group('orders'); clean_post_cache($id); return wc_get_order($id); };
+ $listed=function($id){ return in_array($id,array_map(fn($o)=>$o->get_id(),(new Kunaki_Retry_Queue())->get_failed_orders()),true); };
+ // Read from the database: the killed processes write the mock's log, and this process caches options.
+ $sent=function(){ global $wpdb; $log=maybe_unserialize($wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name='mock_kunaki_log'")); return count(array_filter((array)$log,fn($b)=>false!==strpos($b,'<Order>'))); };
+ $failed=function($kind) use($ids,$fresh){
+  $id=mk($ids['disc'],0,'processing');
+  foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $q) ActionScheduler::store()->cancel_action($q);
+  $o=$fresh($id);
+  if('held'===$kind){ $o->update_meta_data('_kunaki_fulfillment_exhausted','yes'); $o->update_meta_data('_kunaki_fulfillment_last_error','Retries exhausted: Kunaki was unreachable.'); $o->update_meta_data('_kunaki_fulfillment_attempts',3); }
+  else { $o->update_meta_data('_kunaki_fulfillment_error','Kunaki was unreachable.'); $o->update_meta_data('_kunaki_fulfillment_attempts',1); }
+  $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c',time()-7200)); $o->save(); return $id; };
+ // Priority 1 runs before the mock sees the order; PHP_INT_MAX after it has answered and logged it.
+ $kill=function($id,$after){
+  $f="add_filter('pre_http_request',function(\$r,\$a,\$u){ if(".($after?'false!==$r&&':'')."false!==strpos(\$u,'kunaki.com')&&false!==strpos((string)(\$a['body']??''),'<Order>')) posix_kill(getmypid(),9); return \$r; },".($after?'PHP_INT_MAX':'1').",3);";
+  return trim((string)shell_exec('wp --path=/var/www/html eval '.escapeshellarg($f.' (new Kunaki_Order_Fulfillment())->prepare_for_retry('.$id.'); echo "not killed";').' 2>&1')); };
+ $held=function($id) use($fresh,$listed){ $o=$fresh($id); return $listed($id) && 'exhausted'===Kunaki_Order_Fulfillment::get_failure_state($o) && false!==strpos(Kunaki_Order_Fulfillment::get_failure_message($o),'has not recorded a result'); };
+ $why=function($id) use($fresh,$listed){ $o=$fresh($id); return [$listed($id),Kunaki_Order_Fulfillment::get_failure_state($o),Kunaki_Order_Fulfillment::get_failure_message($o)]; };
+ delete_option('mock_kunaki_log');
+ $o1=$failed('held'); $k=$kill($o1,false);
+ t('retry killed: before Kunaki got the order, the Retry process really died', 'not killed'!==$k && 0===$sent(), [$k,$sent()]);
+ t('retry killed: before Kunaki got it, the held order is still listed, held, saying the Retry has no result', $held($o1), $why($o1));
+ $r=(new Kunaki_Order_Fulfillment())->prepare_for_retry($o1);
+ t('retry killed: a second Retry while its lock is still there sends nothing and says a Retry is under way', is_wp_error($r) && false!==strpos($r->get_error_message(),'has not recorded a result') && 0===$sent(), [$r,$sent()]);
+ $o2=$failed('held'); $k2=$kill($o2,true);
+ t('retry killed: after Kunaki accepted it, the held order is still listed, held, saying the Retry has no result', 1===$sent() && $held($o2), [$k2,$sent(),$why($o2)]);
+ $o3=$failed('retrying'); $k3=$kill($o3,true);
+ t('retry killed: after Kunaki accepted a retrying order, it is listed and held, not retrying', 2===$sent() && $held($o3), [$k3,$sent(),$why($o3)]);
+ // The killed processes' locks, standing in for their 5-minute expiry.
+ global $wpdb; foreach([$o1,$o2,$o3] as $id) $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_lock_{$id}"]);
+ WC_Cache_Helper::invalidate_cache_group('orders'); do_action('kunaki_wc_retry_failed_orders');
+ t('retry killed: the retry cron sends none of them again', 2===$sent() && $held($o1) && $held($o2) && $held($o3), [$sent(),$why($o1),$why($o2),$why($o3)]);
+ $r=(new Kunaki_Order_Fulfillment())->prepare_for_retry($o1);
+ t('retry killed: once the lock has gone, Retry sends it and it leaves the list', true===$r && 3===$sent() && !$listed($o1), [$r,$sent(),$why($o1)]);
+ if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
+ break;
 case 'updates':
  // Update notices from GitHub releases. kunaki-mock.php fakes GitHub: mock_github_release is the latest release it reports
  // (none means GitHub can't be reached), and mock_github_log is every URL it was asked for.

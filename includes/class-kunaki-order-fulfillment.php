@@ -471,7 +471,11 @@ class Kunaki_Order_Fulfillment {
 			$order->update_meta_data( self::META_FULFILLMENT_LAST_ERROR, $error_message );
 			$order->delete_meta_data( self::META_FULFILLMENT_ERROR );
 		} else {
+			// Retrying automatically, whatever the order was before: a held
+			// order whose Retry failed again, for one.
 			$order->update_meta_data( self::META_FULFILLMENT_ERROR, $error_message );
+			$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
+			$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
 		}
 		$saved = true;
 		try {
@@ -621,11 +625,23 @@ class Kunaki_Order_Fulfillment {
 			}
 		}
 
-		// Reset retry budget so the order gets a fresh start and doesn't
-		// immediately get re-exhausted by the cron if this attempt fails.
-		$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
+		// Reset the retry budget, so a failure here starts a fresh run of
+		// automatic retries. Until this attempt records its result, the order
+		// is held with a message saying a Retry was started. If the request
+		// dies first (a worker the host kills, a fatal error, a restart), that
+		// is what is left: listed on the Failures page, and not sent again
+		// automatically, because Kunaki may already have received it. Every
+		// recorded result replaces this. The message is also what a second
+		// click sees while this one still holds the lock.
+		$order->update_meta_data( self::META_FULFILLMENT_EXHAUSTED, 'yes' );
+		$order->update_meta_data( self::META_FULFILLMENT_LAST_ERROR, sprintf(
+			/* translators: %s: date and time the Retry was started, in the site's timezone */
+			__( 'A Retry of this order was started at %s and has not recorded a result. If that was more than a few minutes ago, the Retry was interrupted and it is not known whether Kunaki received the order: check your Kunaki account for it before you retry, or it may be sent twice.', 'kunaki-woocommerce' ),
+			wp_date( 'Y-m-d H:i' )
+		) );
+		$order->update_meta_data( self::META_FULFILLMENT_FAILED, gmdate( 'c' ) );
+		$order->delete_meta_data( self::META_FULFILLMENT_ERROR );
 		$order->delete_meta_data( self::META_FULFILLMENT_ATTEMPTS );
-		$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
 		try {
 			$order->save();
 		} catch ( \Throwable $e ) {
