@@ -10,6 +10,14 @@ cd /var/www/html
 mkdir -p wp-content/plugins/kunaki-woocommerce/vendor
 cp -R /src/vendor/yahnis-elsts wp-content/plugins/kunaki-woocommerce/vendor/
 wp plugin activate kunaki-woocommerce >/dev/null
+# The update the real update screen installs: this copy, labelled 99.0.0. It is
+# under wp-content because the CLI and web containers share only that volume.
+wp eval '$src=WP_PLUGIN_DIR."/kunaki-woocommerce"; $dir=WP_CONTENT_DIR."/e2e-zips"; wp_mkdir_p($dir);
+ $z=new ZipArchive(); $z->open("$dir/update.zip",ZipArchive::CREATE|ZipArchive::OVERWRITE);
+ foreach(new RecursiveIteratorIterator(new RecursiveDirectoryIterator($src,FilesystemIterator::SKIP_DOTS)) as $f){ $rel="kunaki-woocommerce/".substr($f->getPathname(),strlen($src)+1); $c=file_get_contents($f->getPathname());
+  if("kunaki-woocommerce/kunaki-woocommerce.php"===$rel){ $c=preg_replace("/^( \\* Version:\\s*)\\S+$/m","\${1}99.0.0",$c,1); $c=preg_replace("/define\\( .KUNAKI_WC_VERSION., .[^\x27]+. \\)/","define( \x27KUNAKI_WC_VERSION\x27, \x2799.0.0\x27 )",$c,1); }
+  $z->addFromString($rel,$c); }
+ $z->close(); echo "zip ok\n";'
 wp rewrite structure '/%postname%/' >/dev/null
 wp option update woocommerce_default_country 'US:NY' >/dev/null
 wp option update woocommerce_coming_soon no >/dev/null

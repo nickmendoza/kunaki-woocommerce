@@ -158,6 +158,48 @@ def damaged_library():
     code='$f=WP_PLUGIN_DIR."/kunaki-woocommerce/kunaki-woocommerce.php"; require dirname($f)."/includes/class-kunaki-updater.php"; $l=dirname(dirname($f)."/".Kunaki_Updater::LIBRARY); $in=function() use($l){ $o=[]; foreach(get_included_files() as $p){ if(0===strpos($p,$l)) $o[]=substr($p,strlen($l)+1); } return $o; }; $n=count($in()); Kunaki_Updater::load_library($f); $a=$in(); $ok=Kunaki_Updater::init($f); echo wp_json_encode([$n,count($a),$ok,(int)has_action("puc_cron_check_updates-kunaki-woocommerce"),array_values(array_diff($in(),$a))]);'
     r=json.loads(wp('eval',code,'--skip-plugins=kunaki-woocommerce') or 'null')
     t('building the checker loads no file of the library that the plugin had not loaded first, but the one only WP-CLI builds',isinstance(r,list) and r[0]==0 and r[1]>0 and r[2] is True and r[3]==1 and r[4]==['Puc/v6p0/WpCliCheckTrigger.php'],r)
+def update_screen(tag):
+    # WordPress's older update screen (update.php?action=upgrade-plugin) switches the plugin off before replacing its files, and
+    # back on from an iframe the result page loads, both silently: neither the deactivation nor the activation hook runs.
+    # Driven here as the admin would, with GitHub faked to offer the ZIP setup.sh built. Each run offers a newer tag (the ZIP
+    # installs 99.0.0 every time), and puts this checkout's copy back afterwards.
+    print('--- update on WordPress\'s older update screen')
+    b=browser(); d=urllib.parse.urlencode({'log':'admin','pwd':'stagepass','wp-submit':'Log In','testcookie':'1'}).encode()
+    b.open(B+'/wp-login.php',timeout=60).read(); b.open(urllib.request.Request(B+'/wp-login.php',data=d),timeout=60).read()
+    def get(u):
+        u=html.unescape(u); u=u if u.startswith('http') else B+'/wp-admin/'+u
+        try: return b.open(u,timeout=120).read().decode(errors='replace')
+        except urllib.error.HTTPError as e: return e.read().decode(errors='replace')
+    def update(tag,iframe):
+        wp('eval',f'update_option("mock_github_zip",WP_CONTENT_DIR."/e2e-zips/update.zip",false); update_option("mock_github_release",array("tag"=>"{tag}","zip"=>true),false); delete_site_option("external_updates-kunaki-woocommerce"); delete_site_transient("update_plugins");')
+        m=re.search(r'href="([^"]*update\.php\?action=upgrade-plugin[^"]*kunaki-woocommerce[^"]*)"',get('plugins.php'))
+        h=get(m.group(1)) if m else ''; f=re.search(r'<iframe[^>]*src="([^"]*action=activate-plugin[^"]*)"',h)
+        if iframe and f: get(f.group(1))
+        return bool(m),'Plugin updated successfully' in h,bool(f)
+    active=lambda: wp('eval','echo (int)in_array("kunaki-woocommerce/kunaki-woocommerce.php",(array)get_option("active_plugins"),true);')=='1'
+    window=lambda: json.loads(wp('option','get','kunaki_wc_catch_up','--format=json') or 'null')
+    after=lambda: wp('eval','echo wp_json_encode([get_option("kunaki_wc_catch_up_notice"),get_option("kunaki_wc_catch_up_last_gap"),count(as_get_scheduled_actions(["hook"=>"kunaki_wc_send_alert","status"=>"pending","per_page"=>-1],"ids"))]);')
+    send=lambda: wp('eval','do_action("kunaki_wc_retry_failed_orders"); foreach(as_get_scheduled_actions(["hook"=>"kunaki_wc_submit_order","status"=>"pending","per_page"=>-1],"ids") as $i) ActionScheduler::runner()->process_action($i,"s");')
+    # Nothing waiting that a scan could send, and no record of an earlier gap.
+    wp('eval','foreach(wc_get_orders(["status"=>["processing"],"limit"=>-1,"return"=>"ids"]) as $x) wc_get_order($x)->update_status("cancelled"); delete_option("kunaki_wc_catch_up"); delete_option("mock_kunaki_log"); update_option("mock_kunaki_mode","ok"); delete_option("kunaki_wc_circuit_breaker");')
+    a0=after()
+    r=update(f'v{tag}.0.0',True); st=window()
+    t('update screen, completed: the update ran, and the result page loads the reactivation iframe',r==(True,True,True),r)
+    t('update screen, completed: the plugin is active again',active())
+    t('update screen, completed: the time it was off is on record, with a scan pending',isinstance(st,dict) and st.get('to',0)>=st.get('from',0)>0 and st.get('cursor')==0,st)
+    send(); log=wp('option','get','mock_kunaki_log','--format=json')
+    t('update screen, completed: the scan sends nothing, holds nothing and alerts nobody',after()==a0 and '<Order>' not in log,(a0,after(),log))
+    r=update(f'v{tag+1}.0.0',False); st=window()
+    t('update screen, cut short: the update ran, and the plugin is left inactive',r[:2]==(True,True) and not active(),r)
+    t('update screen, cut short: the time it went off is on record',isinstance(st,dict) and sorted(st)==['from','off'] and st['off']>0,st)
+    scen('screen_paid'); wp('plugin','activate','kunaki-woocommerce'); send(); oid=wp('option','get','stage_screen_order')
+    o=wp('eval',f'echo wc_get_order({oid or 0})->get_meta("_kunaki_submitted");') if oid else ''
+    t('update screen, cut short: an order paid while it was off is sent once the plugin is switched back on',o=='yes',(oid,o,window()))
+    # This checkout's copy back in place of the 99.0.0 one, and no scan left pending for later checks.
+    cp="cd /src && tar cf - --exclude=vendor --exclude=tests --exclude=.git --exclude=.claude --exclude=claude --exclude=claude.zip --exclude=.idea . | tar xf - -C /var/www/html/wp-content/plugins/kunaki-woocommerce"
+    subprocess.run(['docker','exec','-i','kunakistaging-cli-1','sh','-c',cp])
+    wp('eval','delete_option("kunaki_wc_catch_up"); delete_option("mock_github_release"); delete_option("mock_github_zip"); delete_option("mock_github_log"); delete_option("stage_screen_order"); delete_site_option("external_updates-kunaki-woocommerce"); delete_site_transient("update_plugins");')
+    t('update screen: this checkout\'s copy is back, and active',active() and wp('eval','echo KUNAKI_WC_VERSION;') not in ('','99.0.0'))
 def stampede():
     print('--- concurrent breaker: 8 real processes after cooldown')
     wp('option','update','mock_kunaki_mode','ok'); wp('eval','update_option("kunaki_wc_circuit_breaker",wp_json_encode(["state"=>"open","failure_count"=>5,"last_failure_at"=>time()-999,"opened_at"=>time()-999]),false);')
@@ -218,6 +260,7 @@ for mode in ['disable','enable']:
     t('and the scan for those 60 days is still pending',isinstance(st,dict) and st.get('to',0)-st.get('from',0)>=86400 and st.get('cursor')==0,st)
     scen('catchup2')
     print('--- refunds between payment and submission'); scen('refund')
+    update_screen(100 if mode=='disable' else 200)
 admin(); stampede()
 print('--- update notices from GitHub releases'); scen('updates'); updates_admin(); damaged_library()
 print('--- WP-CLI command on real install'); print(wp('kunaki','sync','--dry-run')[:300]); print(wp('kunaki','sync')[:300])

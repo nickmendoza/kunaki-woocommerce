@@ -30,8 +30,10 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 // has the ZIP the release workflow attaches. 'header' is the version in the main
 // plugin file at that tag, which the library asks for and goes by: the tag's
 // unless given, or false for a file that can't be fetched. Every URL asked for
-// is kept in mock_github_log.
+// is kept in mock_github_log. The release ZIP downloads as the file named in
+// mock_github_zip (setup.sh builds one), or is missing when that is empty.
 add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
+	if ( false !== $pre ) { return $pre; }
 	$host = (string) wp_parse_url( $url, PHP_URL_HOST );
 	if ( 'github.com' !== $host && '.github.com' !== substr( $host, -11 ) && '.githubusercontent.com' !== substr( $host, -22 ) ) { return $pre; }
 	$log = get_option( 'mock_github_log', array() ); $log[] = $url; update_option( 'mock_github_log', $log, false );
@@ -47,6 +49,12 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 		$version = isset( $release['header'] ) ? (string) $release['header'] : ltrim( $tag, 'v' );
 		$source  = preg_replace( '/^( \* Version:\s*)\S+$/m', '${1}' . $version, (string) file_get_contents( $main ), 1 );
 		return $reply( 200, array( 'name' => 'kunaki-woocommerce.php', 'encoding' => 'base64', 'content' => base64_encode( $source ) ) );
+	}
+	$served = (string) get_option( 'mock_github_zip' );
+	if ( "/$repo/releases/download/$tag/kunaki-woocommerce-$tag.zip" === $path && is_readable( $served ) && ! empty( $args['filename'] ) ) {
+		// WordPress streams a download to the file it names, and reads it from there.
+		copy( $served, $args['filename'] );
+		return array( 'headers' => array(), 'body' => '', 'response' => array( 'code' => 200, 'message' => 'OK' ), 'cookies' => array(), 'filename' => $args['filename'] );
 	}
 	if ( "/repos/$repo/releases/latest" !== $path ) { return $reply( 404, array( 'message' => 'Not Found' ) ); }
 	$zip  = 'kunaki-woocommerce-' . $tag . '.zip';

@@ -237,6 +237,123 @@ class CatchUpTest extends KunakiTestCase {
 		$this->assertArrayNotHasKey( Kunaki_Catch_Up::OPTION, $this->options );
 	}
 
+	// --- Silent deactivation and reactivation (WordPress's older update screen) ---
+
+	public function test_leaving_active_plugins_records_when_the_plugin_went_inactive() {
+		$before = time();
+
+		Kunaki_Catch_Up::track_active_plugins( array( 'a/a.php', KUNAKI_WC_PLUGIN_BASENAME ), array( 'a/a.php' ) );
+
+		$state = $this->options[ Kunaki_Catch_Up::OPTION ];
+		$this->assertSame( array( 'from', 'off' ), array_keys( $state ) );
+		$this->assertGreaterThanOrEqual( $before, $state['from'] );
+		$this->assertSame( $state['from'], $state['off'] );
+	}
+
+	public function test_joining_active_plugins_closes_the_window() {
+		$this->options[ Kunaki_Catch_Up::OPTION ] = array( 'from' => 1000, 'off' => 1000 );
+		$before = time();
+
+		Kunaki_Catch_Up::track_active_plugins( array(), array( KUNAKI_WC_PLUGIN_BASENAME ) );
+
+		$state = $this->options[ Kunaki_Catch_Up::OPTION ];
+		$this->assertSame( 1000, $state['from'] );
+		$this->assertGreaterThanOrEqual( $before, $state['to'] );
+		$this->assertSame( 0, $state['cursor'] );
+	}
+
+	/**
+	 * @dataProvider other_plugin_changes
+	 */
+	public function test_another_plugin_changing_does_nothing( $old, $new ) {
+		$this->options[ Kunaki_Catch_Up::OPTION ] = array( 'from' => 1000, 'off' => 1000 );
+		Functions\expect( 'update_option' )->never();
+
+		Kunaki_Catch_Up::track_active_plugins( $old, $new );
+
+		$this->assertSame( array( 'from' => 1000, 'off' => 1000 ), $this->options[ Kunaki_Catch_Up::OPTION ] );
+	}
+
+	public function other_plugin_changes() {
+		return array(
+			'ours active before and after'   => array( array( KUNAKI_WC_PLUGIN_BASENAME ), array( KUNAKI_WC_PLUGIN_BASENAME, 'a/a.php' ) ),
+			'ours inactive before and after' => array( array( 'a/a.php' ), array() ),
+			// Not our entry: a loose comparison must not match it.
+			'a different entry'              => array( array(), array( true ) ),
+		);
+	}
+
+	/**
+	 * @dataProvider old_values_that_are_not_arrays
+	 */
+	public function test_old_value_that_is_not_an_array_is_handled( $old ) {
+		$this->options[ Kunaki_Catch_Up::OPTION ] = array( 'from' => 1000, 'off' => 1000 );
+
+		Kunaki_Catch_Up::track_active_plugins( $old, array( KUNAKI_WC_PLUGIN_BASENAME ) );
+
+		$this->assertSame( 1000, $this->options[ Kunaki_Catch_Up::OPTION ]['from'] );
+		$this->assertArrayHasKey( 'to', $this->options[ Kunaki_Catch_Up::OPTION ] );
+	}
+
+	public function old_values_that_are_not_arrays() {
+		return array(
+			'false'        => array( false ),
+			'empty string' => array( '' ),
+		);
+	}
+
+	public function test_deactivation_hook_then_listener_in_one_request_equals_hook_alone() {
+		$this->options[ Kunaki_Catch_Up::NOTICE_OPTION ] = 3;
+
+		// WordPress runs the deactivation hook, then writes active_plugins.
+		Kunaki_Catch_Up::mark_deactivated();
+		$after_hook = $this->options;
+		Kunaki_Catch_Up::track_active_plugins( array( KUNAKI_WC_PLUGIN_BASENAME ), array() );
+
+		$state = $this->options[ Kunaki_Catch_Up::OPTION ];
+		$this->assertSame( array( 'from', 'off' ), array_keys( $state ) );
+		$this->assertSame( $after_hook[ Kunaki_Catch_Up::OPTION ]['from'], $state['from'] );
+		$this->assertLessThanOrEqual( 1, $state['off'] - $after_hook[ Kunaki_Catch_Up::OPTION ]['off'] );
+		$this->assertSame( 3, $this->options[ Kunaki_Catch_Up::UNREPORTED_OPTION ] );
+	}
+
+	public function test_activation_hook_then_listener_in_one_request_equals_hook_alone() {
+		$off = time() - 2 * DAY_IN_SECONDS;
+		$this->options[ Kunaki_Catch_Up::OPTION ] = array( 'from' => $off, 'off' => $off );
+		$gaps = array();
+		$test = $this;
+		Functions\when( 'update_option' )->alias( function ( $key, $value ) use ( $test, &$gaps ) {
+			if ( Kunaki_Catch_Up::LAST_GAP_OPTION === $key ) {
+				$gaps[] = $value;
+			}
+			$test->options[ $key ] = $value;
+			return true;
+		} );
+
+		// WordPress runs the activation hook, then writes active_plugins.
+		Kunaki_Catch_Up::mark_activated();
+		$on = $this->options[ Kunaki_Catch_Up::OPTION ]['to'];
+		Kunaki_Catch_Up::track_active_plugins( array(), array( KUNAKI_WC_PLUGIN_BASENAME ) );
+
+		$this->assertSame( array( array( 'off' => $off, 'on' => $on ) ), $gaps );
+		$state = $this->options[ Kunaki_Catch_Up::OPTION ];
+		$this->assertSame( $off, $state['from'] );
+		$this->assertSame( 0, $state['cursor'] );
+		$this->assertSame( 0, $state['sent'] );
+		$this->assertSame( 0, $state['held'] );
+	}
+
+	public function test_a_throw_inside_does_not_escape() {
+		Functions\when( 'get_option' )->alias( function () {
+			throw new \RuntimeException( 'database gone' );
+		} );
+
+		Kunaki_Catch_Up::track_active_plugins( array( KUNAKI_WC_PLUGIN_BASENAME ), array() );
+		Kunaki_Catch_Up::track_active_plugins( array(), array( KUNAKI_WC_PLUGIN_BASENAME ) );
+
+		$this->assertArrayNotHasKey( Kunaki_Catch_Up::OPTION, $this->options );
+	}
+
 	// --- The scan ---
 
 	public function test_init_runs_the_scan_before_the_retry_cron_and_shows_the_notice() {

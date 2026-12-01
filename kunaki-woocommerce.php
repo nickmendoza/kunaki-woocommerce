@@ -241,6 +241,11 @@ register_deactivation_hook( __FILE__, function () {
 	}
 } );
 
+// WordPress's older update screen switches the plugin off and back on
+// silently, so neither hook above runs. The active_plugins option changes
+// either way, with this file loaded both times.
+add_action( 'update_option_active_plugins', array( 'Kunaki_Catch_Up', 'track_active_plugins' ), 10, 2 );
+
 // Update notices in wp-admin, from GitHub releases. Started here, not with the
 // other classes on plugins_loaded, so an update is still offered while
 // WooCommerce is inactive. And started last: the update library registers a
