@@ -62,8 +62,16 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
 
+      # Stores are only offered GitHub's "latest release", which never is a
+      # pre-release. So a tag that isn't a plain version number, such as
+      # v1.5.0-rc1, is published as a pre-release, and reaches no store.
       - name: Create GitHub release
-        run: gh release create "$TAG" "kunaki-woocommerce-${TAG}.zip" --generate-notes
+        run: |
+          if [[ "$TAG" =~ ^v?[0-9]+(\.[0-9]+)*$ ]]; then
+            gh release create "$TAG" "kunaki-woocommerce-${TAG}.zip" --generate-notes
+          else
+            gh release create "$TAG" "kunaki-woocommerce-${TAG}.zip" --generate-notes --prerelease
+          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}

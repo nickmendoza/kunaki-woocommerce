@@ -326,7 +326,69 @@ class ReleaseCheckTest extends KunakiTestCase {
 		$this->assertStringNotContainsString( 'continue-on-error', $workflow, 'A failed check has to stop the release.' );
 	}
 
+	/**
+	 * Stores are only offered GitHub's "latest release", which skips
+	 * pre-releases. A tag like v1.5.0-rc1 passes the check when the header
+	 * says 1.5.0-rc1, and compares as newer than 1.4.0, so published as an
+	 * ordinary release it would be offered to every store.
+	 *
+	 * @dataProvider provide_tags_and_whether_they_are_pre_releases
+	 */
+	public function test_a_tag_that_is_not_a_plain_version_is_published_as_a_pre_release( $tag, $pre_release ) {
+		$arguments = $this->publish( $tag );
+
+		$this->assertStringStartsWith( 'release create ' . $tag . ' kunaki-woocommerce-' . $tag . '.zip', $arguments );
+		if ( $pre_release ) {
+			$this->assertStringContainsString( '--prerelease', $arguments );
+		} else {
+			$this->assertStringNotContainsString( '--prerelease', $arguments );
+		}
+	}
+
+	public function provide_tags_and_whether_they_are_pre_releases() {
+		return array(
+			'v1.5.0'       => array( 'v1.5.0', false ),
+			'1.5.0'        => array( '1.5.0', false ),
+			'v1.5.10'      => array( 'v1.5.10', false ),
+			'v1.5.0-rc1'   => array( 'v1.5.0-rc1', true ),
+			'1.5.0-beta.1' => array( '1.5.0-beta.1', true ),
+			'v1.5.0rc1'    => array( 'v1.5.0rc1', true ),
+			'v1.5.0+build' => array( 'v1.5.0+build', true ),
+		);
+	}
+
 	// ── Helpers ────────────────────────────────────────────────────────
+
+	/**
+	 * Run the release workflow's publish step under bash, as GitHub does,
+	 * with a stand-in gh that only prints what it was asked to do.
+	 *
+	 * @param string $tag The tag being released.
+	 * @return string The arguments gh was called with.
+	 */
+	private function publish( $tag ) {
+		$workflow = (string) file_get_contents( $this->root() . '/.github/workflows/release.yml' );
+		$this->assertSame( 1, preg_match( '/- name: Create GitHub release\n {8}run: \|\n((?: {10}.*\n)+)/', $workflow, $match ), 'The publish step is no longer a "run: |" block.' );
+		$script = (string) preg_replace( '/^ {10}/m', '', $match[1] );
+
+		$bin = sys_get_temp_dir() . '/kunaki-gh-' . uniqid();
+		mkdir( $bin );
+		file_put_contents( $bin . '/gh', "#!/bin/sh\necho \"\$*\"\n" );
+		chmod( $bin . '/gh', 0755 );
+		file_put_contents( $bin . '/publish.sh', $script );
+
+		$command = 'PATH=' . escapeshellarg( $bin . PATH_SEPARATOR . getenv( 'PATH' ) ) . ' TAG=' . escapeshellarg( $tag )
+			. ' bash -e ' . escapeshellarg( $bin . '/publish.sh' ) . ' 2>&1';
+		exec( $command, $lines, $status );
+
+		unlink( $bin . '/gh' );
+		unlink( $bin . '/publish.sh' );
+		rmdir( $bin );
+
+		$this->assertSame( 0, $status, implode( "\n", $lines ) );
+
+		return implode( "\n", $lines );
+	}
 
 	/**
 	 * Run the check as the release workflow does.
