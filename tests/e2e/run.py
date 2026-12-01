@@ -261,6 +261,7 @@ for mode in ['disable','enable']:
     scen('catchup2')
     print('--- refunds between payment and submission'); scen('refund')
     print('--- Retry while the retry cron has the order in its batch'); scen('double_retry')
+    print('--- Retry on an order the retry cron is about to mark exhausted'); scen('retry_exhausted_race')
     update_screen(100 if mode=='disable' else 200)
 admin(); stampede()
 print('--- update notices from GitHub releases'); scen('updates'); updates_admin(); damaged_library()

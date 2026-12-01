@@ -223,39 +223,7 @@ class Kunaki_Order_Fulfillment {
 			return;
 		}
 
-		// Fallback check: durable marker written when save_meta_data() also failed.
 		global $wpdb;
-		$fallback_option = '_kunaki_submitted_' . $order_id;
-		$fallback_value  = $wpdb->get_var( $wpdb->prepare(
-			"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
-			$fallback_option
-		) );
-		if ( $fallback_value ) {
-			Kunaki_Logger::info( 'Found fallback submitted marker, restoring meta.', array( 'order_id' => $order_id, 'kunaki_order_id' => $fallback_value ) );
-			$order->update_meta_data( self::META_KUNAKI_ORDER_ID, $fallback_value );
-			$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
-			$order->delete_meta_data( self::META_FULFILLMENT_ERROR );
-			$order->delete_meta_data( self::META_FULFILLMENT_FAILED );
-			$order->delete_meta_data( self::META_FULFILLMENT_ATTEMPTS );
-			$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
-			$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
-			try {
-				$order->save();
-			} catch ( \Throwable $_ ) {
-				// Still can't save — leave the marker for the next attempt.
-				return;
-			}
-			$wpdb->delete( $wpdb->options, array( 'option_name' => $fallback_option ) );
-			$order->add_order_note(
-				sprintf(
-					/* translators: %s: Kunaki order ID */
-					__( 'Order submitted to Kunaki successfully. Kunaki Order ID: %s (recovered from fallback marker)', 'kunaki-woocommerce' ),
-					$fallback_value
-				),
-				false
-			);
-			return;
-		}
 
 		// Acquire an atomic lock to prevent concurrent submissions.
 		// Uses a single row in wp_options with the expiry timestamp as the value.
@@ -288,12 +256,44 @@ class Kunaki_Order_Fulfillment {
 		// Re-check after acquiring lock in case another process submitted before we locked.
 		// Read from the database, not from this process's cache: the retry cron
 		// loads its whole batch first, so its copy of this order can predate a
-		// Retry that sent it and released the lock. WooCommerce clears the same
-		// group on every order save.
-		WC_Cache_Helper::invalidate_cache_group( 'orders' );
-		clean_post_cache( $order_id );
-		$order = wc_get_order( $order_id );
+		// Retry that sent it and released the lock.
+		$order = self::read_order_from_db( $order_id );
 		if ( ! $order || 'yes' === $order->get_meta( self::META_KUNAKI_SUBMITTED ) ) {
+			return;
+		}
+
+		// Fallback check: durable marker written when save_meta_data() also failed.
+		// Under the lock, like the re-check above: a process that sent the order
+		// writes it before releasing the lock, so it is there by now if at all.
+		$fallback_option = '_kunaki_submitted_' . $order_id;
+		$fallback_value  = $wpdb->get_var( $wpdb->prepare(
+			"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+			$fallback_option
+		) );
+		if ( $fallback_value ) {
+			Kunaki_Logger::info( 'Found fallback submitted marker, restoring meta.', array( 'order_id' => $order_id, 'kunaki_order_id' => $fallback_value ) );
+			$order->update_meta_data( self::META_KUNAKI_ORDER_ID, $fallback_value );
+			$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
+			$order->delete_meta_data( self::META_FULFILLMENT_ERROR );
+			$order->delete_meta_data( self::META_FULFILLMENT_FAILED );
+			$order->delete_meta_data( self::META_FULFILLMENT_ATTEMPTS );
+			$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
+			$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
+			try {
+				$order->save();
+			} catch ( \Throwable $_ ) {
+				// Still can't save — leave the marker for the next attempt.
+				return;
+			}
+			$wpdb->delete( $wpdb->options, array( 'option_name' => $fallback_option ) );
+			$order->add_order_note(
+				sprintf(
+					/* translators: %s: Kunaki order ID */
+					__( 'Order submitted to Kunaki successfully. Kunaki Order ID: %s (recovered from fallback marker)', 'kunaki-woocommerce' ),
+					$fallback_value
+				),
+				false
+			);
 			return;
 		}
 
@@ -450,6 +450,23 @@ class Kunaki_Order_Fulfillment {
 				$wpdb->delete( $wpdb->options, array( 'option_name' => $lock_option ) );
 			}
 		}
+	}
+
+	/**
+	 * Load an order from the database, past this process's cache.
+	 *
+	 * Another process (an admin's Retry, the queued submission) may have saved
+	 * the order since this one loaded it. WooCommerce clears the same caches on
+	 * every order save: the orders group holds its meta (and, under HPOS, whole
+	 * orders), and the post caches hold what legacy storage reads.
+	 *
+	 * @param int $order_id WooCommerce order ID.
+	 * @return WC_Order|false
+	 */
+	private static function read_order_from_db( $order_id ) {
+		WC_Cache_Helper::invalidate_cache_group( 'orders' );
+		clean_post_cache( $order_id );
+		return wc_get_order( $order_id );
 	}
 
 	/**
@@ -785,10 +802,11 @@ class Kunaki_Order_Fulfillment {
 		) );
 
 		// Filter in PHP — HPOS NOT EXISTS meta queries can return false positives.
-		$orders = array_filter( $orders, function ( $order ) {
+		$needs_retry = function ( $order ) {
 			return 'yes' !== $order->get_meta( self::META_KUNAKI_SUBMITTED )
 				&& 'yes' !== $order->get_meta( self::META_FULFILLMENT_EXHAUSTED );
-		} );
+		};
+		$orders = array_filter( $orders, $needs_retry );
 
 		if ( empty( $orders ) ) {
 			Kunaki_Logger::debug( 'No failed orders to retry.' );
@@ -802,6 +820,15 @@ class Kunaki_Order_Fulfillment {
 		$long_gap_ended_at = Kunaki_Catch_Up::long_gap_ended_at();
 
 		foreach ( $orders as $order ) {
+			// Decide on the order as it is now. Each order before it can take a
+			// Kunaki request, and in that time an admin's Retry can send this one
+			// or reset its retries; the copy loaded with the batch would then
+			// mark a sent order as needing attention.
+			$order = self::read_order_from_db( $order->get_id() );
+			if ( ! $order || ! $needs_retry( $order ) ) {
+				continue;
+			}
+
 			$attempts = (int) $order->get_meta( self::META_FULFILLMENT_ATTEMPTS );
 			if ( $attempts >= $max_retries ) {
 				// Move the message to LAST_ERROR so the admin can still see it,

@@ -524,18 +524,11 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_fallback_marker_restores_meta_and_cleans_up() {
-		$wpdb = Mockery::mock( 'wpdb' );
-		$wpdb->options = 'wp_options';
-		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( function () { return 'prepared_query'; } );
-		// Return the stored Kunaki Order ID from the durable marker.
-		$wpdb->shouldReceive( 'get_var' )->once()->andReturn( 'KUN555' );
-		$wpdb->shouldReceive( 'delete' )
-			->once()->with( 'wp_options', array( 'option_name' => '_kunaki_submitted_100' ) )
-			->andReturn( true );
-		$GLOBALS['wpdb'] = $wpdb;
+		$db = $this->mock_wpdb_marker( 'KUN555' );
 
 		$order = $this->create_order_mock();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldNotReceive( 'get_items' );
 
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_order_id', 'KUN555' )->once();
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_submitted', 'yes' )->once();
@@ -548,30 +541,35 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'add_order_note' )
 			->with( Mockery::pattern( '/KUN555.*recovered/' ), false )->once();
 
+		Functions\when( 'wc_get_order' )->justReturn( $order );
+		Functions\expect( 'wp_remote_post' )->never();
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 
 		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// The marker is removed once restored, and the lock is released.
+		$this->assertSame( array( '_kunaki_submitted_100', '_kunaki_lock_100' ), $db->deleted );
 	}
 
 	public function test_fallback_marker_save_failure_leaves_marker() {
-		$wpdb = Mockery::mock( 'wpdb' );
-		$wpdb->options = 'wp_options';
-		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( function () { return 'prepared_query'; } );
-		$wpdb->shouldReceive( 'get_var' )->once()->andReturn( 'KUN555' );
-		// Marker should NOT be deleted when save() fails.
-		$wpdb->shouldNotReceive( 'delete' );
-		$GLOBALS['wpdb'] = $wpdb;
+		$db = $this->mock_wpdb_marker( 'KUN555' );
 
 		$order = $this->create_order_mock();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldNotReceive( 'get_items' );
 
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
 		$order->shouldReceive( 'delete_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
 		$order->shouldReceive( 'save' )->once()->andThrow( new \RuntimeException( 'DB down' ) );
 
+		Functions\when( 'wc_get_order' )->justReturn( $order );
+		Functions\expect( 'wp_remote_post' )->never();
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 
 		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// Marker should NOT be deleted when save() fails. The lock still is.
+		$this->assertSame( array( '_kunaki_lock_100' ), $db->deleted );
 	}
 
 	public function test_lock_not_acquired_skips_submission() {
@@ -648,6 +646,25 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	// --- Helpers ---
+
+	/**
+	 * The retry cron reads each order in its batch again before deciding on
+	 * it. Serve these mocks to that read, by ID.
+	 *
+	 * @return \ArrayObject IDs read, in order.
+	 */
+	private function stub_fresh_reads( ...$orders ) {
+		$by_id = array();
+		foreach ( $orders as $order ) {
+			$by_id[ $order->get_id() ] = $order;
+		}
+		$read = new \ArrayObject();
+		Functions\when( 'wc_get_order' )->alias( function ( $id ) use ( $by_id, $read ) {
+			$read[] = $id;
+			return isset( $by_id[ $id ] ) ? $by_id[ $id ] : false;
+		} );
+		return $read;
+	}
 
 	private function create_order_mock() {
 		$order = Mockery::mock( 'WC_Order' );
@@ -890,6 +907,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		Functions\expect( 'get_option' )->with( 'kunaki_wc_max_retries', 3 )->andReturn( '3' );
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 
+		$this->stub_fresh_reads( $order );
 		$this->mock_wpdb_recovery();
 
 		$this->fulfillment->retry_failed_orders();
@@ -951,6 +969,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		Functions\expect( 'get_option' )->with( 'kunaki_wc_max_retries', 3 )->andReturn( '3' );
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 
+		$this->stub_fresh_reads( $order );
 		$this->mock_wpdb_recovery();
 
 		$this->fulfillment->retry_failed_orders();
@@ -1017,6 +1036,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
 
 		Functions\expect( 'wc_get_orders' )->once()->andReturn( array( $order ) );
+		$this->stub_fresh_reads( $order );
 		$this->mock_wpdb_recovery();
 
 		$this->fulfillment->retry_failed_orders();
@@ -1031,6 +1051,75 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		// In the wp-admin notice, and in the one alert this tick raises.
 		$this->assertSame( 1, $options['kunaki_wc_catch_up_notice'] );
 		$this->assertSame( 1, $options['kunaki_wc_catch_up_unreported'] );
+	}
+
+	/**
+	 * The retry cron loads its batch, then can spend minutes on Kunaki requests
+	 * before it reaches an order. An admin's Retry can send that order in the
+	 * meantime. Deciding on the copy from the batch, the cron would mark the
+	 * sent order as out of retries, or hold it, and put it on the Failures page.
+	 *
+	 * @dataProvider decisions_the_batch_copy_would_make
+	 */
+	public function test_retry_cron_leaves_alone_an_order_sent_since_its_batch_loaded( $options, $stale_meta ) {
+		$this->stub_options( $options );
+		$stale_meta = new \ArrayObject( $stale_meta );
+		$notes      = new \ArrayObject();
+		$stale      = $this->create_waiting_order( $stale_meta, $notes );
+		$stale->shouldNotReceive( 'save' );
+		$stale->shouldNotReceive( 'save_meta_data' );
+
+		// What the Retry saved: sent, with its failure record cleared.
+		$fresh_meta = new \ArrayObject( array(
+			'_kunaki_submitted' => 'yes',
+			'_kunaki_order_id'  => 'KUN777',
+		) );
+		$fresh      = $this->create_waiting_order( $fresh_meta, $notes );
+		$fresh->shouldNotReceive( 'save' );
+		$fresh->shouldNotReceive( 'save_meta_data' );
+
+		// The fresh copy is only what a read past this process's cache returns.
+		$cleaned = array();
+		Functions\when( 'clean_post_cache' )->alias( function ( $id ) use ( &$cleaned ) {
+			$cleaned[] = $id;
+		} );
+		Functions\when( 'wc_get_order' )->alias( function ( $id ) use ( &$cleaned, $stale, $fresh ) {
+			$past_cache = in_array( 'orders', \WC_Cache_Helper::$invalidated, true ) && in_array( $id, $cleaned, true );
+			return $past_cache ? $fresh : $stale;
+		} );
+		Functions\expect( 'wc_get_orders' )->once()->andReturn( array( $stale ) );
+		Functions\expect( 'wp_remote_post' )->never();
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+		$this->mock_wpdb_recovery();
+
+		$this->fulfillment->retry_failed_orders();
+
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $fresh_meta );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_last_error', $fresh_meta );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $stale_meta );
+		$this->assertSame( array(), $notes->getArrayCopy() );
+	}
+
+	public function decisions_the_batch_copy_would_make() {
+		$on = time() - HOUR_IN_SECONDS;
+		return array(
+			'out of retries' => array(
+				array(),
+				array(
+					'_kunaki_fulfillment_error'     => 'Connection timed out',
+					'_kunaki_fulfillment_failed_at' => gmdate( 'c', time() - DAY_IN_SECONDS ),
+					'_kunaki_fulfillment_attempts'  => '3',
+				),
+			),
+			'waited through a long break' => array(
+				array( 'kunaki_wc_catch_up_last_gap' => array( 'off' => $on - 3 * DAY_IN_SECONDS, 'on' => $on ) ),
+				array(
+					'_kunaki_fulfillment_error'     => 'Connection timed out',
+					'_kunaki_fulfillment_failed_at' => gmdate( 'c', $on - 4 * DAY_IN_SECONDS ),
+					'_kunaki_fulfillment_attempts'  => '1',
+				),
+			),
+		);
 	}
 
 	public function waits_through_a_long_gap() {
@@ -1110,6 +1199,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order = $this->create_waiting_order( $meta, $notes );
 
 		Functions\expect( 'wc_get_orders' )->once()->andReturn( array( $order ) );
+		$this->stub_fresh_reads( $order );
 		$this->mock_wpdb_recovery();
 
 		$this->fulfillment->retry_failed_orders();
@@ -1137,6 +1227,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			->once()->with( 100, 'retries_exhausted', 'Connection timed out' );
 
 		Functions\expect( 'wc_get_orders' )->once()->andReturn( array( $order ) );
+		$this->stub_fresh_reads( $order );
 		$this->mock_wpdb_recovery();
 
 		$this->fulfillment->retry_failed_orders();
@@ -1553,6 +1644,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		Functions\expect( 'get_option' )->with( 'kunaki_wc_max_retries', 3 )->andReturn( '5' );
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 
+		$this->stub_fresh_reads( $order );
 		$this->mock_wpdb_recovery();
 
 		$this->fulfillment->retry_failed_orders();
@@ -1593,14 +1685,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_fallback_marker_recovery_adds_order_note() {
-		$wpdb = Mockery::mock( 'wpdb' );
-		$wpdb->options = 'wp_options';
-		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( function () { return 'prepared_query'; } );
-		$wpdb->shouldReceive( 'get_var' )->once()->andReturn( 'KUN555' );
-		$wpdb->shouldReceive( 'delete' )
-			->once()->with( 'wp_options', array( 'option_name' => '_kunaki_submitted_100' ) )
-			->andReturn( true );
-		$GLOBALS['wpdb'] = $wpdb;
+		$this->mock_wpdb_marker( 'KUN555' );
 
 		$order = $this->create_order_mock();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
@@ -1610,9 +1695,69 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'add_order_note' )
 			->with( Mockery::pattern( '/KUN555.*recovered/' ), false )->once();
 
+		Functions\when( 'wc_get_order' )->justReturn( $order );
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 
 		$this->fulfillment->handle_order_processing( 100, $order );
+	}
+
+	/**
+	 * A process that sends an order and can't save it writes the durable
+	 * marker before it releases the lock. A process that read "no marker"
+	 * before taking the lock would then send the order again, so the marker
+	 * is read under the lock, after the fresh re-check, and restored onto
+	 * that fresh copy.
+	 */
+	public function test_fallback_marker_is_read_under_the_lock_and_restored_onto_a_fresh_copy() {
+		$db = $this->mock_wpdb_marker( 'KUN555' );
+
+		// This process's copy, from before the other process sent the order.
+		$stale = $this->create_order_mock();
+		$stale->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$stale->shouldNotReceive( 'update_meta_data' );
+		$stale->shouldNotReceive( 'save' );
+
+		// Its saves failed, so the order itself still doesn't say "submitted".
+		$fresh = $this->create_order_mock();
+		$fresh->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$fresh->shouldNotReceive( 'get_items' );
+		$fresh->shouldReceive( 'update_meta_data' )->with( '_kunaki_order_id', 'KUN555' )->once();
+		$fresh->shouldReceive( 'update_meta_data' )->with( '_kunaki_submitted', 'yes' )->once();
+		$fresh->shouldReceive( 'delete_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		$fresh->shouldReceive( 'save' )->once();
+		$fresh->shouldReceive( 'add_order_note' )->once();
+
+		$log = $db->log;
+		Functions\when( 'clean_post_cache' )->alias( function ( $id ) use ( $log ) {
+			$log[] = 'clean:' . $id;
+		} );
+		Functions\when( 'wc_get_order' )->alias( function ( $id ) use ( $log, $fresh ) {
+			$log[] = 'wc_get_order:' . $id;
+			return $fresh;
+		} );
+		Functions\expect( 'wp_remote_post' )->never();
+		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
+
+		$this->fulfillment->handle_order_processing( 100, $stale );
+
+		$this->assertSame( array( 'lock', 'clean:100', 'wc_get_order:100', 'marker' ), $log->getArrayCopy() );
+		$this->assertSame( array( '_kunaki_submitted_100', '_kunaki_lock_100' ), $db->deleted );
+	}
+
+	public function test_fallback_marker_is_not_read_when_the_lock_is_taken() {
+		$db = $this->mock_wpdb_marker( 'KUN555', false );
+
+		$order = $this->create_order_mock();
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldNotReceive( 'update_meta_data' );
+		Functions\expect( 'wc_get_order' )->never();
+		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// Restored by whichever process holds the lock, or by the next run.
+		$this->assertSame( array( 'lock' ), $db->log->getArrayCopy() );
+		$this->assertSame( array(), $db->deleted );
 	}
 
 	public function test_race_condition_recheck_skips_already_submitted() {
@@ -2087,6 +2232,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		Functions\expect( 'get_option' )->with( 'kunaki_wc_max_retries', 3 )->andReturn( '3' );
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 
+		$this->stub_fresh_reads( $order1, $order2 );
 		$this->mock_wpdb_recovery();
 
 		// Only order2 alerts: order1's exhausted state wasn't saved, so the next
@@ -2118,6 +2264,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		Functions\expect( 'get_option' )->with( 'kunaki_wc_max_retries', 3 )->andReturn( '3' );
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 
+		$this->stub_fresh_reads( $order );
 		$this->mock_wpdb_recovery();
 
 		// Should complete without exception; logger is called as fallback.
@@ -2282,11 +2429,15 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 		$this->mock_wpdb_recovery();
 
-		// Neither order should attempt submission — circuit is open.
-		Functions\expect( 'wc_get_order' )->never();
+		// Neither order should attempt submission — circuit is open. The loop
+		// stops at the first order, so the second isn't even read again.
+		$read = $this->stub_fresh_reads( $order1, $order2 );
+		$order1->shouldNotReceive( 'get_items' );
+		$order2->shouldNotReceive( 'get_items' );
+		Functions\expect( 'wp_remote_post' )->never();
 
 		$this->fulfillment->retry_failed_orders();
-		$this->addToAssertionCount( 1 );
+		$this->assertSame( array( 100 ), $read->getArrayCopy() );
 	}
 
 	public function test_prepare_for_retry_save_throws_returns_wp_error() {
@@ -2807,6 +2958,42 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$wpdb->shouldReceive( 'esc_like' )->andReturnUsing( function ( $text ) { return $text; } );
 
 		$GLOBALS['wpdb'] = $wpdb;
+	}
+
+	/**
+	 * A wpdb that hands out the lock (or not) and holds a durable submitted
+	 * marker for order 100.
+	 *
+	 * @param string $marker   The marker's value: the Kunaki order ID.
+	 * @param bool   $acquired Whether the lock is free.
+	 * @return object `log` (ArrayObject: 'lock', 'marker') and `deleted` (option names).
+	 */
+	private function mock_wpdb_marker( $marker, $acquired = true ) {
+		$db          = new \stdClass();
+		$db->log     = new \ArrayObject();
+		$db->deleted = array();
+
+		$wpdb          = Mockery::mock( 'wpdb' );
+		$wpdb->options = 'wp_options';
+		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( function ( $query ) { return $query; } );
+		$wpdb->shouldReceive( 'query' )->andReturnUsing( function ( $query ) use ( $db, $acquired ) {
+			if ( 0 === strpos( $query, 'INSERT IGNORE' ) ) {
+				$db->log[] = 'lock';
+				return $acquired ? 1 : 0;
+			}
+			return 0;
+		} );
+		$wpdb->shouldReceive( 'get_var' )->andReturnUsing( function () use ( $db, $marker ) {
+			$db->log[] = 'marker';
+			return $marker;
+		} );
+		$wpdb->shouldReceive( 'delete' )->andReturnUsing( function ( $table, $where ) use ( $db ) {
+			$db->deleted[] = $where['option_name'];
+			return 1;
+		} );
+		$GLOBALS['wpdb'] = $wpdb;
+
+		return $db;
 	}
 
 	private function mock_wpdb_recovery() {
