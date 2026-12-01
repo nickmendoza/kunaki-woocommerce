@@ -56,6 +56,8 @@ This plugin addresses these concerns through atomic locking, idempotent submissi
 
 From version 1.5.0, a new release shows up in WordPress like any other plugin update: on **Dashboard > Updates** and on the **Plugins** page, where the plugin's row also has a **Check for updates** link. The plugin asks GitHub for the latest release about twice a day. Only a release that carries the built ZIP is offered, never GitHub's "Source code" archives. A tag that isn't a plain version number, such as `v1.5.0-rc1`, is published as a pre-release, and pre-releases are never offered.
 
+The plugin asks GitHub without an account, and GitHub answers 60 such requests an hour from one IP address. A check takes three. On shared hosting, where many sites can share an address, a check is sometimes refused: **Check for updates** then shows a GitHub API error, and a later check works once the hour is up. Nothing is wrong with the site when that happens.
+
 Version 1.4.0 and older can't do this, so the update to 1.5.0 is installed by hand, once:
 
 1. Download the new `kunaki-woocommerce-x.x.x.zip` from the [latest GitHub release](https://github.com/nickmendoza/kunaki-woocommerce/releases/latest).
