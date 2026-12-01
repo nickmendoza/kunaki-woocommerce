@@ -483,6 +483,11 @@ case 'updates':
  t('updates: nothing is offered while GitHub cannot be reached', null===$o && $asked('/releases/latest'), [$o,get_option('mock_github_log')]);
  delete_option('mock_github_release'); delete_option('mock_github_log');
  break;
+case 'screen_paid':
+ // The update screen left the plugin inactive: a disc order paid with Kunaki shipping now gets nothing from it.
+ t('update screen: the plugin is inactive while this order is paid', !class_exists('Kunaki_Order_Fulfillment'));
+ update_option('stage_screen_order',mk($ids['disc'],0,'processing'),false);
+ break;
 case 'alerts2':
  t('deactivation cancels queued alerts', !as_get_scheduled_actions(['hook'=>'kunaki_wc_send_alert','status'=>'pending','per_page'=>-1],'ids'));
  // Left flagged, the first outage after reactivation would send no alert.

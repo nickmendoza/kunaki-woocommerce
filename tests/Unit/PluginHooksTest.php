@@ -35,6 +35,22 @@ class PluginHooksTest extends KunakiTestCase {
 		$this->assertLessThan( strpos( $source, 'register_deactivation_hook(' ), $require );
 	}
 
+	public function test_silent_deactivation_and_reactivation_are_tracked() {
+		// WordPress's older update screen switches the plugin off and on
+		// without either hook. The listener must be added at the top level: in
+		// the reactivation request, activate_plugin() includes this file long
+		// after plugins_loaded. At the start of a line means the top level.
+		$source = $this->source();
+		$line   = "add_action( 'update_option_active_plugins', array( 'Kunaki_Catch_Up', 'track_active_plugins' ), 10, 2 );";
+
+		$this->assertSame( 1, preg_match( '/^' . preg_quote( $line, '/' ) . '$/m', $source ) );
+		$this->assertSame( 1, substr_count( $source, "'track_active_plugins'" ) );
+		$this->assertGreaterThan(
+			strpos( $source, "require_once __DIR__ . '/includes/class-kunaki-catch-up.php';" ),
+			strpos( $source, $line )
+		);
+	}
+
 	// ── Update notices ─────────────────────────────────────────────────
 	//
 	// The same goes for the update checker: the main file starts it, and a

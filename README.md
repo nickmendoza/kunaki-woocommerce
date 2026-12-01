@@ -66,7 +66,7 @@ Version 1.4.0 and older can't do this, so the update to 1.5.0 is installed by ha
 
 Settings, order data, and product links are kept either way. Don't delete the plugin to update it: deleting runs the uninstall cleanup, which removes your settings, and also order and product data if **Remove Data on Uninstall** is on.
 
-After an update, check on the **Plugins** page that the plugin is still active. **Update now** on the Plugins page and **Update Plugins** on Dashboard > Updates keep it switched on while its files are replaced. WordPress's older update screen doesn't: it switches the plugin off first and back on at the end, without telling the plugin either time. That screen is what the update button in the **View details** window leads to when the window was opened from Dashboard > Updates, and what **Update now** leads to with JavaScript off. If it is closed early, or the update fails part-way, the plugin stays off, and orders paid before you switch it back on are not found afterwards (see the limits under [Catching Up After Deactivation](#catching-up-after-deactivation)).
+After an update, check on the **Plugins** page that the plugin is still active. **Update now** on the Plugins page and **Update Plugins** on Dashboard > Updates keep it switched on while its files are replaced. WordPress's older update screen doesn't: it switches the plugin off first and back on at the end, without telling the plugin either time. That screen is what the update button in the **View details** window leads to when the window was opened from Dashboard > Updates, and what **Update now** leads to with JavaScript off. If it is closed early, or the update fails part-way, the plugin stays off. From 1.5.1 on, the plugin records when that screen switches it off, so orders paid before you switch it back on are found as after any deactivation. There are two exceptions. The update **to** 1.5.1 isn't recorded, because 1.5.0 doesn't record it. A copy that is network-activated on a multisite network isn't recorded either.
 
 Update notices come with the release ZIP. A copy installed from a git clone, or from one of the "Source code" archives, works as usual but is never told about a new version, because it lacks the library that checks. Its row on the Plugins page says so. The row also says so, with the reason, if the update checker is there and could not start: with part of its library missing from the plugin's folder, for one. Installing the release ZIP again, by the three steps above, replaces a damaged copy.
 
@@ -212,7 +212,7 @@ The scan never calls Kunaki. It writes the same failure record as any other unse
 
 Limits:
 
-- With no record of a deactivation, nothing is scanned, and waiting orders are retried however long the plugin was inactive. That covers a first install, the first update from 1.4.0 done by deactivating first, and a plugin that went inactive without WordPress running its deactivation hook (its files removed by hand, or an update on WordPress's older update screen that never switched it back on, see [Updating](#updating)).
+- With no record of a deactivation, nothing is scanned, and waiting orders are retried however long the plugin was inactive. That covers a first install, the first update from 1.4.0 done by deactivating first, and a plugin that went inactive without WordPress running its deactivation hook (its files removed by hand).
 - An order that returned to Processing during the gap but was first paid before it is not found, because the scan goes by paid date.
 - A customer who paid another shipping method for faster delivery gets Kunaki's cheapest option when you click Retry. To send it another way, place that order with Kunaki yourself. Kunaki bills its own shipping price whatever the customer paid.
 - Moving a held order out of Processing and back sends it if it has a Kunaki shipping choice, as it would any other unsent order.
@@ -279,7 +279,7 @@ The test suite runs entirely outside WordPress. No WordPress installation, no da
 
 This isolation strategy means tests execute in seconds, run in CI without infrastructure, and validate plugin logic without conflating it with WordPress behavior.
 
-692 unit tests cover:
+703 unit tests cover:
 
 | Area | What's Validated |
 |------|-----------------|
@@ -290,7 +290,7 @@ This isolation strategy means tests execute in seconds, run in CI without infras
 | Product Meta | 10-character alphanumeric validation, capability checks, admin column rendering, safe handling of absent POST fields |
 | Logger | Debug gating based on settings, log level routing, structured JSON context, invalid UTF-8 fallback |
 | Retry Queue | AJAX handler permission and input validation, `prepare_for_retry` guard clauses, admin page hook registration, choosing the cheapest Kunaki shipping at Retry for an order that has none, leaving the order untouched when that lookup fails, and Retry on an order whose discs were all refunded |
-| Catch-Up Scan | Recording the inactive window, the paid-date query with its 30-day cap and its five minutes either side, the second pass after reactivation, the 24-hour rule measured when the scan runs, holding orders with no Kunaki shipping choice, every reason an order is left alone, an order WooCommerce can't load, batching, the lock, a window that changes mid-scan, the admin notice, one report per cron run for the orders it holds (also when the run that held them never got to report), that the activation and deactivation hooks record the window, and that a short break after a long one leaves the long one on record |
+| Catch-Up Scan | Recording the inactive window, the paid-date query with its 30-day cap and its five minutes either side, the second pass after reactivation, the 24-hour rule measured when the scan runs, holding orders with no Kunaki shipping choice, every reason an order is left alone, an order WooCommerce can't load, batching, the lock, a window that changes mid-scan, the admin notice, one report per cron run for the orders it holds (also when the run that held them never got to report), that the activation and deactivation hooks record the window, recording it when WordPress's older update screen switches the plugin off and on without either hook, and that a short break after a long one leaves the long one on record |
 | Alerts | Master and channel switches, background queueing, one alert per outage however the API flaps, delayed recovery alert, resending an order or password alert that wasn't delivered, treating an alert that throws while it is built as not delivered, dropping an alert for an order that was cancelled or refunded, the unreadable-password alert, one alert for all the orders a catch-up scan holds, the message for each order case, error text capping, admin email fallback, Slack URL allowlist, and that each event only fires after its change is saved |
 | Circuit Breaker | State transitions (closed/open/half_open), threshold and cooldown configuration, error classification (infrastructure vs. business logic), probe recovery, admin state reporting |
 | CLI Command | Dry-run listing, limit enforcement, sync dispatch, empty-queue handling |

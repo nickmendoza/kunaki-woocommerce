@@ -149,6 +149,53 @@ class Kunaki_Catch_Up {
 	}
 
 	/**
+	 * Record the plugin going inactive or coming back when no hook says so.
+	 *
+	 * Hooked to update_option_active_plugins. WordPress's older update screen
+	 * (Plugin_Upgrader::upgrade()) switches the plugin off before replacing its
+	 * files and back on afterwards, both silently, so neither the deactivation
+	 * nor the activation hook runs. The switch-off runs in the version being
+	 * updated from, and the reactivation in the version being updated to.
+	 *
+	 * On a normal deactivation or activation the hook has already run in the
+	 * same request, and running the mark_* method again leaves the same state.
+	 *
+	 * Only the window is recorded. Queued submissions and alerts are left as
+	 * they are, unlike in the deactivation hook. A queued submission still
+	 * blocks the scan and is sent after reactivation, and one that failed
+	 * while the plugin was inactive is found by the scan. If held orders were
+	 * waiting to be looked at, they are reported again after reactivation,
+	 * as after any deactivation. If an alert about them was still queued,
+	 * that means two alerts, which is accepted.
+	 *
+	 * A network-activated copy on multisite is listed in active_sitewide_plugins,
+	 * which this doesn't watch.
+	 *
+	 * @param mixed $old Active plugins before the change.
+	 * @param mixed $new Active plugins after it.
+	 */
+	public static function track_active_plugins( $old, $new ) {
+		$is = false;
+		try {
+			$was = in_array( KUNAKI_WC_PLUGIN_BASENAME, (array) $old, true );
+			$is  = in_array( KUNAKI_WC_PLUGIN_BASENAME, (array) $new, true );
+
+			if ( $was && ! $is ) {
+				self::mark_deactivated();
+			} elseif ( ! $was && $is ) {
+				self::mark_activated();
+			}
+		} catch ( \Throwable $e ) {
+			// This runs inside WordPress's update and activation code, where the
+			// plugin's logger may not be loaded.
+			if ( defined( 'WP_DEBUG' ) && WP_DEBUG ) {
+				// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log -- Only in debug mode.
+				error_log( 'Kunaki WooCommerce: could not record the plugin being switched ' . ( $is ? 'on' : 'off' ) . ' silently. ' . $e->getMessage() );
+			}
+		}
+	}
+
+	/**
 	 * When the plugin last came back from being inactive for a day or more.
 	 *
 	 * An order that was already waiting for an automatic retry at that moment
