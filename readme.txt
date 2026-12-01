@@ -3,7 +3,7 @@ Contributors: mobilecodemedia
 Tags: kunaki, woocommerce, fulfillment, cd, shipping
 Requires at least: 5.8
 Tested up to: 7.1
-Stable tag: 1.4.0
+Stable tag: 1.5.0
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -116,6 +116,15 @@ Yes. The plugin works with WooCommerce High-Performance Order Storage (custom or
 
 == Changelog ==
 
+= 1.5.0 =
+* Feat: Updates from GitHub appear in WordPress like any other plugin update, on Dashboard > Updates and on the Plugins page, with a "Check for updates" link. This is the last version you install by hand.
+* Feat: Optional email and Slack alerts when an order needs you (it failed every retry, can't be sent until something is fixed, or Kunaki declined it), when Kunaki's API goes down and comes back, and when the saved Kunaki password can't be read. Off by default; turn them on under WooCommerce > Settings > Kunaki > Alerts.
+* Feat: Orders paid while the plugin was inactive are found when you activate it again, going back at most 30 days. Ones paid in the last 24 hours with a Kunaki shipping choice are sent. Older ones, and ones with no Kunaki shipping choice, wait under WooCommerce > Kunaki Failures for one Retry click, and a notice (and an alert, if alerts are on) says how many.
+* Feat: Retry on an order with no Kunaki shipping choice sends it with the cheapest Kunaki option for its address, and records that choice in an order note.
+* Change: An order that was already waiting for an automatic retry when the plugin was deactivated is held for a Retry click if the plugin was off for a day or more, in case it was fulfilled another way.
+* Fix: Discs refunded before an order is sent are no longer sent to Kunaki. An order with every disc refunded is taken off the failure lists instead of being retried forever.
+* Tested up to WordPress 7.1 and WooCommerce 11.2.
+
 = 1.4.0 =
 * Feat: Predictive delivery estimates at checkout, based on past manufacturing times and transit days.
 * Feat: Customers with discs going to a country Kunaki doesn't ship to now see "Sorry, discs can't be shipped to <country>" instead of WooCommerce's generic no-shipping message. The plugin no longer calls Kunaki for these countries.
@@ -160,6 +169,9 @@ Yes. The plugin works with WooCommerce High-Performance Order Storage (custom or
 * Fix: Reset retry budget when admin manually retries an exhausted order.
 
 == Upgrade Notice ==
+
+= 1.5.0 =
+Install this one by hand (Plugins > Add New > Upload Plugin, then "Replace current with uploaded"). From then on, updates appear in WordPress. Adds email and Slack alerts, and catches up on orders paid while the plugin was inactive.
 
 = 1.4.0 =
 Deleting the plugin now keeps order history and product links unless you turn on "Remove Data on Uninstall". Adds block checkout support, delivery estimates, and a clear message for countries Kunaki doesn't ship to.
