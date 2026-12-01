@@ -260,6 +260,7 @@ for mode in ['disable','enable']:
     t('and the scan for those 60 days is still pending',isinstance(st,dict) and st.get('to',0)-st.get('from',0)>=86400 and st.get('cursor')==0,st)
     scen('catchup2')
     print('--- refunds between payment and submission'); scen('refund')
+    print('--- Retry while the retry cron has the order in its batch'); scen('double_retry')
     update_screen(100 if mode=='disable' else 200)
 admin(); stampede()
 print('--- update notices from GitHub releases'); scen('updates'); updates_admin(); damaged_library()

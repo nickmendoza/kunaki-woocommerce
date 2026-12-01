@@ -60,6 +60,8 @@ function get_transient( string $key ) { return false; }
 function set_transient( string $key, $value, int $expiration = 0 ): bool { return true; }
 function delete_transient( string $key ): bool { return true; }
 function wp_cache_delete( string $key, string $group = '' ): bool { return true; }
+/** @param int|\WP_Post $post */
+function clean_post_cache( $post ): void {}
 function wp_remote_post( string $url, array $args = [] ) { return []; }
 function wp_remote_retrieve_response_code( $response ): int { return 200; }
 function wp_remote_retrieve_body( $response ): string { return ''; }
@@ -212,6 +214,10 @@ class WC_Shipping_Method {
 
 class WC_Admin_Settings {
 	public static function add_error( string $text ): void {}
+}
+
+class WC_Cache_Helper {
+	public static function invalidate_cache_group( string $group ): void {}
 }
 
 class WC_Settings_Page {

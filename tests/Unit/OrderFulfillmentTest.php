@@ -19,11 +19,20 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	/** @var bool Whether saving that order's meta throws. */
 	public $meta_save_throws = false;
 
+	/** @var int[] Order IDs passed to clean_post_cache(). */
+	public $cleaned_posts = array();
+
 	protected function set_up() {
 		parent::set_up();
 		$this->fulfillment      = new Kunaki_Order_Fulfillment();
 		$this->meta_saves       = 0;
 		$this->meta_save_throws = false;
+		$this->cleaned_posts    = array();
+
+		$test = $this;
+		Functions\when( 'clean_post_cache' )->alias( function ( $id ) use ( $test ) {
+			$test->cleaned_posts[] = $id;
+		} );
 
 		Functions\when( 'wc_get_logger' )->justReturn(
 			Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing()
@@ -232,6 +241,10 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'add_order_note' )->with( Mockery::pattern( '/KUN999/' ), false )->once();
 
 		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// The re-check after the lock read the order past this process's cache.
+		$this->assertSame( array( 'orders' ), \WC_Cache_Helper::$invalidated );
+		$this->assertSame( array( 100 ), $this->cleaned_posts );
 	}
 
 	public function test_country_name_strips_parenthetical_code() {
@@ -574,6 +587,64 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 
 		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// Nothing is sent, so nothing is cleared.
+		$this->assertSame( array(), \WC_Cache_Helper::$invalidated );
+		$this->assertSame( array(), $this->cleaned_posts );
+	}
+
+	/**
+	 * The retry cron loads its batch first. A Retry can send one of those
+	 * orders and release the lock before the cron reaches it, so the cron's
+	 * cached copy still says "not submitted". The re-check after the lock
+	 * must read past that cache, or the order is sent twice.
+	 */
+	public function test_recheck_after_lock_reads_past_this_process_cache() {
+		$log                 = array();
+		$invalidated_at_lock = null;
+
+		$wpdb          = Mockery::mock( 'wpdb' );
+		$wpdb->options = 'wp_options';
+		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( function ( $query ) { return $query; } );
+		$wpdb->shouldReceive( 'get_var' )->andReturn( null );
+		$wpdb->shouldReceive( 'query' )->andReturnUsing( function ( $query ) use ( &$log, &$invalidated_at_lock ) {
+			if ( 0 === strpos( $query, 'INSERT IGNORE' ) ) {
+				$log[]               = 'lock';
+				$invalidated_at_lock = \WC_Cache_Helper::$invalidated;
+			}
+			return 1;
+		} );
+		$wpdb->shouldReceive( 'delete' )->andReturn( 1 );
+		$GLOBALS['wpdb'] = $wpdb;
+
+		// This process's copy, from when its batch was loaded.
+		$stale = $this->create_order_mock();
+		$stale->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$stale->shouldNotReceive( 'get_items' );
+
+		// What another process saved before this one took the lock.
+		$fresh = $this->create_order_mock();
+		$fresh->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( 'yes' );
+		$fresh->shouldNotReceive( 'get_items' );
+
+		Functions\when( 'clean_post_cache' )->alias( function ( $id ) use ( &$log ) {
+			$log[] = 'clean:' . $id;
+		} );
+		Functions\when( 'wc_get_order' )->alias( function ( $id ) use ( &$log, $stale, $fresh ) {
+			$log[]   = 'wc_get_order:' . $id;
+			$cleared = in_array( 'orders', \WC_Cache_Helper::$invalidated, true ) && in_array( 'clean:' . $id, $log, true );
+			return $cleared ? $fresh : $stale;
+		} );
+		Functions\expect( 'wp_remote_post' )->never();
+		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
+
+		$this->fulfillment->handle_order_processing( 100, $stale );
+
+		// The orders group is cleared once, after the lock (not before it).
+		$this->assertSame( array(), $invalidated_at_lock );
+		$this->assertSame( array( 'orders' ), \WC_Cache_Helper::$invalidated );
+		// The order's own cache is cleared after the lock and before the re-check.
+		$this->assertSame( array( 'lock', 'clean:100', 'wc_get_order:100' ), $log );
 	}
 
 	// --- Helpers ---

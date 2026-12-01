@@ -261,6 +261,17 @@ if ( ! class_exists( 'WC_Admin_Settings' ) ) {
 	}
 }
 
+if ( ! class_exists( 'WC_Cache_Helper' ) ) {
+	class WC_Cache_Helper {
+		/** @var string[] Groups invalidated so far. Reset in KunakiTestCase::set_up(). */
+		public static $invalidated = array();
+
+		public static function invalidate_cache_group( $group ) {
+			self::$invalidated[] = $group;
+		}
+	}
+}
+
 // ── Load plugin source files ─────────────────────────────────────────
 require_once KUNAKI_WC_PLUGIN_DIR . 'includes/encryption.php';
 require_once KUNAKI_WC_PLUGIN_DIR . 'includes/class-kunaki-logger.php';

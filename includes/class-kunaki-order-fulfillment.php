@@ -286,6 +286,12 @@ class Kunaki_Order_Fulfillment {
 		try {
 
 		// Re-check after acquiring lock in case another process submitted before we locked.
+		// Read from the database, not from this process's cache: the retry cron
+		// loads its whole batch first, so its copy of this order can predate a
+		// Retry that sent it and released the lock. WooCommerce clears the same
+		// group on every order save.
+		WC_Cache_Helper::invalidate_cache_group( 'orders' );
+		clean_post_cache( $order_id );
 		$order = wc_get_order( $order_id );
 		if ( ! $order || 'yes' === $order->get_meta( self::META_KUNAKI_SUBMITTED ) ) {
 			return;
