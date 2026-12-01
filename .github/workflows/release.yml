@@ -48,8 +48,30 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
 
+      # From 1.5.0 on, stores are offered this ZIP as an update. It stops here
+      # instead of being published if its version isn't this tag's (the update
+      # checker reads the version from the plugin's header at the tag, so stores
+      # would be offered the wrong number, or nothing), if the update checker's
+      # library or any of its code is missing, or if that library isn't the one
+      # that was read and tested.
+      - name: Check the ZIP before it is published
+        run: |
+          CHECK_DIR=$(mktemp -d)
+          unzip -q "kunaki-woocommerce-${TAG}.zip" -d "$CHECK_DIR"
+          php .github/scripts/check-release-zip.php "$CHECK_DIR/kunaki-woocommerce" "$TAG"
+        env:
+          TAG: ${{ github.ref_name }}
+
+      # Stores are only offered GitHub's "latest release", which never is a
+      # pre-release. So a tag that isn't a plain version number, such as
+      # v1.5.0-rc1, is published as a pre-release, and reaches no store.
       - name: Create GitHub release
-        run: gh release create "$TAG" "kunaki-woocommerce-${TAG}.zip" --generate-notes
+        run: |
+          if [[ "$TAG" =~ ^v?[0-9]+(\.[0-9]+)*$ ]]; then
+            gh release create "$TAG" "kunaki-woocommerce-${TAG}.zip" --generate-notes
+          else
+            gh release create "$TAG" "kunaki-woocommerce-${TAG}.zip" --generate-notes --prerelease
+          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}

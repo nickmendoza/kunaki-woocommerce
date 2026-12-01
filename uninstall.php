@@ -27,6 +27,13 @@ delete_option( 'kunaki_wc_catch_up_unreported' );
 wp_clear_scheduled_hook( 'kunaki_wc_sync_order_status' );
 wp_clear_scheduled_hook( 'kunaki_wc_retry_failed_orders' );
 
+// What the update checker keeps: when it last asked GitHub and what it found.
+// It is stored network-wide on multisite, hence the site option. The library
+// removes its own cron job at deactivation; this covers one that never ran.
+delete_site_option( 'external_updates-kunaki-woocommerce' );
+delete_site_transient( 'puc_manual_check_errors-kunaki-woocommerce' );
+wp_clear_scheduled_hook( 'puc_cron_check_updates-kunaki-woocommerce' );
+
 // Pending background submissions and alerts (Action Scheduler ships with WooCommerce).
 if ( function_exists( 'as_unschedule_all_actions' ) ) {
 	// Hook only: passed a group as well, this would only cancel jobs with no args.

@@ -9,6 +9,9 @@ class UninstallTest extends KunakiTestCase {
 	/** @var string[] Values passed to DELETE queries via prepare(). */
 	private $deleted_keys = array();
 
+	/** @var string[] Site options, site transients and cron hooks removed, each with its kind in front. */
+	private $removed = array();
+
 	protected function set_up() {
 		parent::set_up();
 		if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
@@ -43,7 +46,20 @@ class UninstallTest extends KunakiTestCase {
 			}
 		};
 
-		Functions\when( 'wp_clear_scheduled_hook' )->justReturn( true );
+		$this->removed = array();
+		$removed       = &$this->removed;
+		Functions\when( 'wp_clear_scheduled_hook' )->alias( function ( $hook ) use ( &$removed ) {
+			$removed[] = 'cron:' . $hook;
+			return 0;
+		} );
+		Functions\when( 'delete_site_option' )->alias( function ( $key ) use ( &$removed ) {
+			$removed[] = 'site_option:' . $key;
+			return true;
+		} );
+		Functions\when( 'delete_site_transient' )->alias( function ( $key ) use ( &$removed ) {
+			$removed[] = 'site_transient:' . $key;
+			return true;
+		} );
 		Functions\when( 'delete_transient' )->justReturn( true );
 		Functions\when( 'as_unschedule_all_actions' )->justReturn( 1 );
 		Functions\when( 'esc_sql' )->returnArg();
@@ -96,6 +112,27 @@ class UninstallTest extends KunakiTestCase {
 		$deleted = $this->uninstall( 'no' );
 		$this->assertContains( 'kunaki_wc_catch_up_notice', $deleted );
 		$this->assertContains( 'kunaki_wc_catch_up_unreported', $deleted );
+	}
+
+	/**
+	 * @dataProvider data_choices
+	 */
+	public function test_what_the_update_checker_stored_is_always_removed( $delete_data ) {
+		// When it last asked GitHub and what it found: a cache, not order data.
+		// The names are the library's own, for the slug the plugin gives it.
+		$this->uninstall( $delete_data );
+
+		$this->assertContains( 'site_option:external_updates-' . \Kunaki_Updater::SLUG, $this->removed );
+		$this->assertContains( 'site_transient:puc_manual_check_errors-' . \Kunaki_Updater::SLUG, $this->removed );
+		// The library removes this at deactivation. Uninstall covers a deactivation hook that never ran.
+		$this->assertContains( 'cron:puc_cron_check_updates-' . \Kunaki_Updater::SLUG, $this->removed );
+	}
+
+	public function data_choices() {
+		return array(
+			'order data kept'    => array( 'no' ),
+			'order data removed' => array( 'yes' ),
+		);
 	}
 
 	public function test_alert_settings_and_queued_alerts_are_always_removed() {

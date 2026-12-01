@@ -1,4 +1,6 @@
-# Exclude dev files from git archive (release zips)
+# Left out of `git archive` output and of GitHub's "Source code" archives.
+# Release ZIPs are not built this way. .github/workflows/release.yml builds
+# them with vendor/ in, because the update checker's library lives there.
 tests/                 export-ignore
 vendor/                export-ignore
 composer.json          export-ignore

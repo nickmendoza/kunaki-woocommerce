@@ -14,6 +14,7 @@
  * Requires PHP: 7.4
  * WC requires at least: 6.0
  * WC tested up to: 11.2
+ * Update URI:  https://github.com/nickmendoza/kunaki-woocommerce
  */
 
 defined( 'ABSPATH' ) || exit;
@@ -239,3 +240,15 @@ register_deactivation_hook( __FILE__, function () {
 		as_unschedule_all_actions( Kunaki_Alerts::SEND_ACTION );
 	}
 } );
+
+// Update notices in wp-admin, from GitHub releases. Started here, not with the
+// other classes on plugins_loaded, so an update is still offered while
+// WooCommerce is inactive. And started last: the update library registers a
+// deactivation callback of its own, and callbacks run in the order they were
+// registered, so the one above still runs first.
+// The file is optional: a build without it shows no update notices and is
+// otherwise the same.
+if ( is_readable( __DIR__ . '/includes/class-kunaki-updater.php' ) ) {
+	require_once __DIR__ . '/includes/class-kunaki-updater.php';
+	Kunaki_Updater::init( __FILE__ );
+}

@@ -54,13 +54,21 @@ This plugin addresses these concerns through atomic locking, idempotent submissi
 
 ### Updating
 
-The plugin doesn't update itself. To install a new version:
+From version 1.5.0, a new release shows up in WordPress like any other plugin update: on **Dashboard > Updates** and on the **Plugins** page, where the plugin's row also has a **Check for updates** link. The plugin asks GitHub for the latest release about twice a day. Only a release that carries the built ZIP is offered, never GitHub's "Source code" archives. A tag that isn't a plain version number, such as `v1.5.0-rc1`, is published as a pre-release, and pre-releases are never offered.
+
+The plugin asks GitHub without an account, and GitHub answers 60 such requests an hour from one IP address. A check takes three. On shared hosting, where many sites can share an address, a check is sometimes refused: **Check for updates** then shows a GitHub API error, and a later check works once the hour is up. Nothing is wrong with the site when that happens.
+
+Version 1.4.0 and older can't do this, so the update to 1.5.0 is installed by hand, once:
 
 1. Download the new `kunaki-woocommerce-x.x.x.zip` from the [latest GitHub release](https://github.com/nickmendoza/kunaki-woocommerce/releases/latest).
 2. In WordPress, go to **Plugins > Add New > Upload Plugin** and upload it.
 3. When WordPress says the plugin is already installed, choose **Replace current with uploaded**.
 
-Settings, order data, and product links are kept. Don't delete the plugin to update it: deleting runs the uninstall cleanup, which removes your settings, and also order and product data if **Remove Data on Uninstall** is on.
+Settings, order data, and product links are kept either way. Don't delete the plugin to update it: deleting runs the uninstall cleanup, which removes your settings, and also order and product data if **Remove Data on Uninstall** is on.
+
+After an update, check on the **Plugins** page that the plugin is still active. **Update now** on the Plugins page and **Update Plugins** on Dashboard > Updates keep it switched on while its files are replaced. WordPress's older update screen doesn't: it switches the plugin off first and back on at the end, without telling the plugin either time. That screen is what the update button in the **View details** window leads to when the window was opened from Dashboard > Updates, and what **Update now** leads to with JavaScript off. If it is closed early, or the update fails part-way, the plugin stays off, and orders paid before you switch it back on are not found afterwards (see the limits under [Catching Up After Deactivation](#catching-up-after-deactivation)).
+
+Update notices come with the release ZIP. A copy installed from a git clone, or from one of the "Source code" archives, works as usual but is never told about a new version, because it lacks the library that checks. Its row on the Plugins page says so. The row also says so, with the reason, if the update checker is there and could not start: with part of its library missing from the plugin's folder, for one. Installing the release ZIP again, by the three steps above, replaces a damaged copy.
 
 ### Screenshots
 
@@ -103,7 +111,7 @@ If your store only sells discs, you can also limit **WooCommerce > Settings > Ge
 
 ## Architecture Overview
 
-The plugin is organized into fourteen single-responsibility components, coordinated by a singleton orchestrator. No component performs direct SQL outside controlled locking primitives.
+The plugin is organized into sixteen single-responsibility components, coordinated by a singleton orchestrator. No component performs direct SQL outside controlled locking primitives.
 
 ```
 kunaki-woocommerce.php                   Bootstrap, constants, encryption filters, cron setup
@@ -115,6 +123,8 @@ includes/
   class-kunaki-order-status-sync.php     Cron-based status polling with per-order locks
   class-kunaki-retry-queue.php           Failed order admin page with manual retry
   class-kunaki-catch-up.php              Finds orders paid while the plugin was inactive
+  class-kunaki-alerts.php                Email and Slack alerts for outages and orders that need a person
+  class-kunaki-updater.php               Update notices in wp-admin from GitHub releases
   class-kunaki-product-meta.php          Product editor field, validation, admin column
   class-kunaki-settings.php              WooCommerce settings tab
   class-kunaki-circuit-breaker.php       API circuit breaker with state machine
@@ -202,7 +212,7 @@ The scan never calls Kunaki. It writes the same failure record as any other unse
 
 Limits:
 
-- With no record of a deactivation, nothing is scanned, and waiting orders are retried however long the plugin was inactive. That covers a first install, the first update from 1.4.0 done by deactivating first, and a plugin that went inactive without WordPress running its deactivation hook (its files removed by hand).
+- With no record of a deactivation, nothing is scanned, and waiting orders are retried however long the plugin was inactive. That covers a first install, the first update from 1.4.0 done by deactivating first, and a plugin that went inactive without WordPress running its deactivation hook (its files removed by hand, or an update on WordPress's older update screen that never switched it back on, see [Updating](#updating)).
 - An order that returned to Processing during the gap but was first paid before it is not found, because the scan goes by paid date.
 - A customer who paid another shipping method for faster delivery gets Kunaki's cheapest option when you click Retry. To send it another way, place that order with Kunaki yourself. Kunaki bills its own shipping price whatever the customer paid.
 - Moving a held order out of Processing and back sends it if it has a Kunaki shipping choice, as it would any other unsent order.
@@ -269,7 +279,7 @@ The test suite runs entirely outside WordPress. No WordPress installation, no da
 
 This isolation strategy means tests execute in seconds, run in CI without infrastructure, and validate plugin logic without conflating it with WordPress behavior.
 
-596 unit tests cover:
+685 unit tests cover:
 
 | Area | What's Validated |
 |------|-----------------|
@@ -290,7 +300,9 @@ This isolation strategy means tests execute in seconds, run in CI without infras
 | Shipping Packages | Mixed cart splitting, per-package rate filtering, destination preservation, package naming, contents_cost recalculation, multi-package splitting, unsupported-country and outage messages on classic and block checkout |
 | Order Queries | Every order query works under legacy storage as well as HPOS (no `meta_query`, which WooCommerce ignores without HPOS) |
 | Bootstrap | Shipping method registration, hook registration, singleton orchestrator, admin asset loading per screen |
-| Uninstall | Order history, product links and the record of when the plugin was inactive kept by default, locks and cached rates always removed, all data removed when the store opts in |
+| Uninstall | Order history, product links and the record of when the plugin was inactive kept by default, locks, cached rates and what the update checker stored always removed, all data removed when the store opts in |
+| Updater | Building the update library's checker for this repository from the library version in `vendor/` (not a newer one another plugin has loaded), finding that library beside the plugin file and naming its two classes in the order they are built, loading what the checker is made of, and what it builds every time, before it is built, so that a library with one of those missing is turned down while nothing is hooked into WordPress yet (and one that only lacks its optional debug panel is not), offering only a release that carries the built ZIP (never a source archive, a tag or a branch), setting both limits before the checker exists so that one which fails part-way is limited too, a ZIP name that matches what the release workflow builds, doing nothing when the library is missing, a library that throws never taking the plugin down, the note on the Plugins page when update notices are off and why, what "Check for updates" says when the newest release has no ZIP, that the installed library is the pinned version and has the classes, methods and names the plugin relies on, and that the main file starts it whether or not WooCommerce is active and after its own deactivation hook |
+| Release Check | The check a release ZIP has to pass before it is published: refused when its version isn't the tag's (the plugin header and `KUNAKI_WC_VERSION` have to agree with each other, in a pull request too, and with the tag at a release), without the updater file, without the update library (what `git archive` or a build that leaves `vendor/` out would produce), with any PHP file of that library missing, changed or added compared with the copy Composer installed, or with the library at any commit but the one that was read and tested; that a library at another commit, at one Composer didn't record, or with changed code is refused before any of it runs; that the library is loaded through the plugin's own code, so a plugin that has stopped finding or loading it, or that asks it for a part it doesn't have, is refused as well; that the library Composer installs today is the commit that was read; that the release workflow runs the check on the ZIP it built, with the tag, before publishing it; and that it publishes a tag that isn't a plain version number as a pre-release, which stores are never offered |
 | Encryption | AES-256-GCM round-trip, invalid/corrupt input handling, salt rotation detection, and that listeners are told once and can't break reading the password |
 
 ```bash

@@ -48,6 +48,12 @@ No customer data is sent to Kunaki until an order is placed or shipping rates ar
 
 Kunaki's website: [https://kunaki.com](https://kunaki.com)
 
+**Third-Party Service: GitHub**
+
+This plugin is distributed from GitHub. About twice a day, and when you open the Plugins or Updates screen, it asks GitHub's API for the plugin's latest release, so WordPress can offer the update. The request carries no account, order or customer data. Like any request WordPress makes, it shows GitHub your server's IP address and your site's URL. An update is downloaded from GitHub when you choose to install it.
+
+GitHub's website: [https://github.com](https://github.com)
+
 == Installation ==
 
 1. Upload the `kunaki-woocommerce` folder to `/wp-content/plugins/`, or install directly through the WordPress plugin screen.
@@ -89,6 +95,10 @@ When you activate the plugin again, it looks for disc orders paid while it was o
 = Can I be told when an order fails? =
 
 Yes. Under **WooCommerce > Settings > Kunaki > Alerts**, turn on alerts and choose email, Slack, or both. You'll get one message per order that needs you, one for all the orders found waiting after the plugin was inactive, one when Kunaki's API goes down and when it recovers, and one if the saved Kunaki password can't be read (for example after your site's security salts change). Alerts are off by default.
+
+= How do I update the plugin? =
+
+From version 1.5.0, updates appear in WordPress under **Dashboard > Updates** and on the **Plugins** page, like any other plugin. Version 1.4.0 and older are updated by hand, once: download the ZIP from the latest GitHub release, go to **Plugins > Add New > Upload Plugin**, upload it, and choose **Replace current with uploaded**. Your settings and order data are kept. Don't delete the plugin to update it. After an update, check on the **Plugins** page that the plugin is still active.
 
 = Is my password stored securely? =
 

@@ -4,7 +4,7 @@ Unit tests mock WooCommerce, so they can't catch behaviour that only shows up on
 
 ## Run
 
-Needs Docker and Python 3.
+Needs Docker and Python 3, and `composer install` run in the repo first: the update checker's library is copied in from `vendor/`.
 
 ```sh
 tests/e2e/run.sh
@@ -18,6 +18,7 @@ The full output goes to `tests/e2e/out.txt`, and WP-CLI's stderr to `tests/e2e/e
 
 - **Real:** WordPress, WooCommerce (pinned in `setup.sh`), MariaDB, Action Scheduler, the Store API, the block cart and checkout pages, and the admin screens.
 - **Faked:** Kunaki's API. `kunaki-mock.php` is a must-use plugin that intercepts requests to kunaki.com. So these checks never place a real Kunaki order. Test that by hand in Kunaki's Test mode before a release.
+- **Faked:** GitHub, which the update checker asks for the latest release. The same must-use plugin answers every request to github.com, so the checks never use the network. They show which release is offered as an update. They don't download or install one: do that by hand before a release that changes the update checker.
 
 All passwords and emails in these files are throwaway values for the disposable containers.
 
@@ -28,7 +29,7 @@ All passwords and emails in these files are throwaway values for the disposable 
 | `run.sh` | Starts the containers, runs setup and the checks, and cleans up |
 | `docker-compose.yml` | WordPress, WP-CLI and MariaDB. Mounts the repo read-only at `/src` |
 | `setup.sh` | Installs WordPress and WooCommerce, copies the plugin in, and creates the test products |
-| `kunaki-mock.php` | Fakes Kunaki's API. The `mock_kunaki_mode` option set to `down` simulates an outage, `mock_kunaki_status` sets the order status it reports, and `mock_kunaki_two_rates` adds a dearer shipping rate ahead of the usual one |
+| `kunaki-mock.php` | Fakes Kunaki's API. The `mock_kunaki_mode` option set to `down` simulates an outage, `mock_kunaki_status` sets the order status it reports, and `mock_kunaki_two_rates` adds a dearer shipping rate ahead of the usual one. Also fakes GitHub: it is unreachable unless `mock_github_release` holds the latest release to report, and `mock_github_log` lists the URLs that were asked for. It also serves the main plugin file as it is at the release's tag, with the tag's version in its header unless the release says otherwise (`header`) |
 | `s.php` | Server-side scenarios, run with `wp eval-file` |
 | `run.py` | Runs the scenarios under both storage modes, and drives the Store API, block pages and admin over HTTP |
 
@@ -41,3 +42,8 @@ All passwords and emails in these files are throwaway values for the disposable 
 - `mkq()` builds an order from product quantities and works out its totals, which `refund_line()` needs: WooCommerce won't refund more than an order's total. `mk()` leaves the total at zero.
 - The catch-up scan isn't finished until it has looked once more, five minutes after reactivation. The scenarios don't wait: they move the stored window ten minutes into the past and run the cron hook again.
 - To switch order storage, use `wp wc hpos enable` and `wp wc hpos disable`. `wp option update` doesn't switch it.
+- `setup.sh` copies the update checker's library into the plugin, as the release ZIP has it. The reinstall near the end copies the plugin without it, which is what a git clone looks like: the plugin must still activate, with no update check.
+- The update checker asks GitHub at most every 12 hours. The `updates` scenario turns that limit off with the library's `puc_check_now-kunaki-woocommerce` filter.
+- The update checker goes by the version in the main plugin file's header at the release's tag, and by the tag only when it can't fetch that file. The `updates` scenario shows both ways the two can disagree, and the fallback. That is why the release workflow refuses a tag that isn't the header's version.
+- `damaged_library()` takes one file at a time out of the installed update library: each class the checker builds every time it is built (`Kunaki_Updater::PARTS`). wp-admin must still load, with no checker hooked in and the row saying it could not start. It then checks the list itself, in a WP-CLI process where the plugin wasn't loaded: building the checker must load no file of the library that `load_library()` hadn't loaded first, apart from the trigger it only builds under WP-CLI. If the library is updated and that fails, the list needs the class it names.
+- `updates_admin()` reads the plugin's row on the real Plugins page, as the admin that `admin()` logged in, and follows the row's own "Check for updates" link while the faked GitHub reports a release with no ZIP. The row is read once more after the reinstall without the library, where it has to say that this copy shows no update notices.
