@@ -3,7 +3,7 @@ Contributors: mobilecodemedia
 Tags: kunaki, woocommerce, fulfillment, cd, shipping
 Requires at least: 5.8
 Tested up to: 7.1
-Stable tag: 1.5.0
+Stable tag: 1.5.1
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -116,6 +116,11 @@ Yes. The plugin works with WooCommerce High-Performance Order Storage (custom or
 
 == Changelog ==
 
+= 1.5.1 =
+* Fix: WordPress's older update screen switches the plugin off before an update and back on at the end, without telling the plugin either time. If the update was cut short, the plugin was left off with no record of when it went off, and orders paid before you switched it back on were never sent. The plugin now records it, and those orders are found like after any other deactivation. That screen is where the "View details" window's update button leads when the window was opened from Dashboard > Updates, and where "Update now" leads with JavaScript off.
+* This fix protects updates from 1.5.1 onward. It doesn't cover the update to 1.5.1 itself, because 1.5.0 is the version running that update. After this one update, check on the Plugins page that the plugin is active.
+* Not covered on a multisite network where the plugin is network-activated.
+
 = 1.5.0 =
 * Feat: Updates from GitHub appear in WordPress like any other plugin update, on Dashboard > Updates and on the Plugins page, with a "Check for updates" link. This is the last version you install by hand.
 * Feat: Optional email and Slack alerts when an order needs you (it failed every retry, can't be sent until something is fixed, or Kunaki declined it), when Kunaki's API goes down and comes back, and when the saved Kunaki password can't be read. Off by default; turn them on under WooCommerce > Settings > Kunaki > Alerts.
@@ -169,6 +174,9 @@ Yes. The plugin works with WooCommerce High-Performance Order Storage (custom or
 * Fix: Reset retry budget when admin manually retries an exhausted order.
 
 == Upgrade Notice ==
+
+= 1.5.1 =
+Orders paid while WordPress's older update screen has the plugin switched off are now found. This doesn't cover the update to 1.5.1 itself: afterwards, check on the Plugins page that the plugin is active.
 
 = 1.5.0 =
 Install this one by hand (Plugins > Add New > Upload Plugin, then "Replace current with uploaded"). From then on, updates appear in WordPress. Adds email and Slack alerts, and catches up on orders paid while the plugin was inactive.
