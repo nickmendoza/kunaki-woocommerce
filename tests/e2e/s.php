@@ -140,10 +140,12 @@ case 'alerts':
  $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_lock_{$id}"]); $run_alerts();
  t('put-off order alert is sent once the send is over, as the order is still held', 1===count($GLOBALS['mails']) && 1===count($GLOBALS['slack']) && !$pending(), [$subjects(),count($pending())]);
  // The send records a result of its own after the alert was put off (it fails permanently again, which raises its own
- // alert), so the put-off one would be a second, older copy of the same news: only one is sent. The second's wait makes the
- // new failure's time later than when the alert was put off, as a real send's would be.
+ // alert), so the put-off one would be a second, older copy of the same news: only one is sent. Started as a new second
+ // begins, after the order's first failure (whose message is the same), so the new failure is recorded in the same second
+ // the alert was put off, as when Kunaki turns an order down at once. Compared with the put-off time, it wasn't newer.
  $reset(); $id=$bad_order(); $wpdb->insert($wpdb->options,['option_name'=>"_kunaki_lock_{$id}",'option_value'=>(string)(time()+300),'autoload'=>'no']);
- $run_alerts(); sleep(1); $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_lock_{$id}"]);
+ $s=time(); while(time()===$s) usleep(5000);
+ $run_alerts(); $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_lock_{$id}"]);
  (new Kunaki_Order_Fulfillment())->handle_order_processing($id); $queued=count($pending()); $run_alerts();
  t('put-off order alert is not sent when the send recorded a result that raised its own alert', 2===$queued && 1===count($GLOBALS['mails']) && 1===count($GLOBALS['slack']) && !$pending(), [$queued,$subjects(),count($pending())]);
 

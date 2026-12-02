@@ -466,7 +466,7 @@ class Kunaki_Order_Fulfillment {
 	 * @param int $order_id WooCommerce order ID.
 	 * @return WC_Order|false
 	 */
-	private static function read_order_from_db( $order_id ) {
+	public static function read_order_from_db( $order_id ) {
 		WC_Cache_Helper::invalidate_cache_group( 'orders' );
 		clean_post_cache( $order_id );
 		return wc_get_order( $order_id );
