@@ -17,6 +17,7 @@ abstract class KunakiTestCase extends TestCase {
 	protected function set_up() {
 		parent::set_up();
 		Monkey\setUp();
+		\WC_Cache_Helper::$invalidated = array();
 	}
 
 	protected function tear_down() {

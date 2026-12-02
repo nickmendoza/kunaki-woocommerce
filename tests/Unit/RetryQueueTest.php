@@ -65,8 +65,12 @@ class RetryQueueTest extends KunakiTestCase {
 		parent::set_up();
 		$this->fulfillment = new Kunaki_Order_Fulfillment();
 
+		// handle_order_processing() clears the order's cache before its re-check.
+		Functions\when( 'clean_post_cache' )->justReturn();
+
 		// Retry's hold message carries the time it was started.
 		Functions\when( 'wp_date' )->justReturn( '2026-12-01 14:02' );
+
 		Functions\when( 'wc_get_logger' )->justReturn(
 			Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing()
 		);

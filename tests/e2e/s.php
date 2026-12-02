@@ -513,6 +513,130 @@ case 'retry_killed':
  t('retry killed: once the lock has gone, Retry sends it and it leaves the list', true===$r && 3===$sent() && !$listed($o1), [$r,$sent(),$why($o1)]);
  if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
  break;
+case 'double_retry':
+ // The retry cron loads its whole batch first. An admin clicks Retry on an order in that batch (process B, a separate `wp`
+ // process with its own memory), which sends it and releases the lock before the cron reaches it. The cron's cached copy
+ // still says "not submitted", so its re-check after the lock must read past that cache, or the order is sent twice.
+ // Run just before update_screen(), which cancels every Processing order anyway: none here may be in the cron's batch.
+ // The catch-up scenarios leave a long break on record, which would hold $o1 instead of skipping it (and save it).
+ // Put back afterwards: the uninstall checks need it.
+ $gap=get_option('kunaki_wc_catch_up_last_gap'); delete_option('kunaki_wc_catch_up_last_gap');
+ update_option('mock_kunaki_mode','ok'); delete_option('kunaki_wc_circuit_breaker');
+ foreach(wc_get_orders(['status'=>['processing'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ $o1=mk($ids['disc']); $o2=mk($ids['disc']);
+ foreach([$o1=>time()-120,$o2=>time()-60] as $id=>$at){ $o=wc_get_order($id); $o->set_date_created($at); $o->set_status('processing'); $o->save(); }
+ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $q) ActionScheduler::store()->cancel_action($q);
+ // Both failed their first attempt. $o1 failed again a minute ago, so the cron skips it for backoff and saves nothing:
+ // any order save would clear the cron's order cache and hide the bug.
+ foreach([$o1=>1,$o2=>0] as $id=>$n){ $o=wc_get_order($id); $o->update_meta_data('_kunaki_fulfillment_error','Kunaki was unreachable.'); $o->update_meta_data('_kunaki_fulfillment_attempts',$n); if($n) $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c',time()-60)); $o->save(); }
+ // B runs when the cron clears an expired lock on $o2: after it has read $o2 for its decisions, just before it takes the lock.
+ $b=null;
+ add_filter('query',function($q) use($o2,&$b){
+  if(null===$b && false!==strpos($q,"'_kunaki_lock_{$o2}'") && 0===stripos(ltrim($q),'DELETE')){
+   $b='running';
+   $b=trim((string)shell_exec('wp --path=/var/www/html eval '.escapeshellarg('$r=(new Kunaki_Order_Fulfillment())->prepare_for_retry('.$o2.'); echo is_wp_error($r)?"error: ".$r->get_error_message():"retry ok";').' 2>&1'));
+  }
+  return $q;
+ });
+ (new Kunaki_Order_Fulfillment())->retry_failed_orders();
+ t('double retry: the Retry itself went through', 'retry ok'===$b, $b);
+ // A fresh read, not this process's cache.
+ WC_Cache_Helper::invalidate_cache_group('orders'); clean_post_cache($o2);
+ $sent=[]; foreach(wc_get_order_notes(['order_id'=>$o2]) as $n) if(false!==strpos($n->content,'submitted to Kunaki successfully')) $sent[]=$n->content;
+ $kid=(string)wc_get_order($o2)->get_meta('_kunaki_order_id');
+ t('double retry: an order Retry sent while the retry cron had it in its batch is sent once', 1===count($sent) && ''!==$kid && false!==strpos($sent[0],$kid), [$kid,$sent]);
+ t('double retry: the order ahead of it was skipped for backoff, not held', ''===(string)wc_get_order($o1)->get_meta('_kunaki_fulfillment_exhausted'));
+ if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
+ break;
+case 'retry_exhausted_race':
+ // The retry cron decides "retries used up" for each order in its batch. An admin clicks Retry on an order that has used
+ // them all (process B), which resets its retries and sends it before the cron reaches it. The cron must decide on the
+ // order as it is now, not as it was when the batch loaded, or it marks a sent order as needing attention.
+ // The catch-up scenarios leave a long break on record, which would hold the order instead. Put back afterwards.
+ $gap=get_option('kunaki_wc_catch_up_last_gap'); delete_option('kunaki_wc_catch_up_last_gap');
+ update_option('mock_kunaki_mode','ok'); delete_option('kunaki_wc_circuit_breaker'); delete_option('mock_kunaki_log');
+ foreach(wc_get_orders(['status'=>['processing'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ $id=mk($ids['disc'],0,'processing');
+ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $q) ActionScheduler::store()->cancel_action($q);
+ $o=wc_get_order($id); $o->update_meta_data('_kunaki_fulfillment_error','Kunaki was unreachable.'); $o->update_meta_data('_kunaki_fulfillment_attempts',max(1,absint(get_option('kunaki_wc_max_retries',3)))); $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c',time()-DAY_IN_SECONDS)); $o->save();
+ // B runs when the cron reads the long-break option: once, after its batch has loaded and before it goes through it.
+ $b=null;
+ add_filter('pre_option_kunaki_wc_catch_up_last_gap',function($pre) use($id,&$b){
+  if(null===$b){
+   $b='running';
+   $b=trim((string)shell_exec('wp --path=/var/www/html eval '.escapeshellarg('$r=(new Kunaki_Order_Fulfillment())->prepare_for_retry('.$id.'); echo is_wp_error($r)?"error: ".$r->get_error_message():"retry ok";').' 2>&1'));
+  }
+  return $pre;
+ });
+ (new Kunaki_Order_Fulfillment())->retry_failed_orders();
+ t('exhausted race: the Retry itself went through', 'retry ok'===$b, $b);
+ // A fresh read, not this process's cache.
+ WC_Cache_Helper::invalidate_cache_group('orders'); clean_post_cache($id); $o=wc_get_order($id);
+ // B wrote the mock's log, so it is read from the database: this process's option cache predates it.
+ global $wpdb; $mlog=maybe_unserialize($wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name='mock_kunaki_log'"));
+ $sent=count(array_filter(is_array($mlog)?$mlog:[],fn($x)=>false!==strpos($x,'<Order>')));
+ t('exhausted race: the order is sent once', 1===$sent && 'yes'===$o->get_meta('_kunaki_submitted'), [$sent,$o->get_meta('_kunaki_order_id')]);
+ $exh=array_filter(wc_get_order_notes(['order_id'=>$id]),fn($n)=>false!==strpos($n->content,'retries exhausted'));
+ t('exhausted race: the retry cron does not mark the order it saw sent as needing attention', ''===(string)$o->get_meta('_kunaki_fulfillment_exhausted') && !$exh, [$o->get_meta('_kunaki_fulfillment_exhausted'),$o->get_meta('_kunaki_fulfillment_last_error')]);
+ if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
+ break;
+case 'retry_in_flight':
+ // The plugin is back from a long break, and an order that failed before it is still retrying (it has its failure message,
+ // so the retry cron loads it). An admin clicks Retry on it. Retry resets its retries and saves, then takes the lock and
+ // waits on Kunaki. The retry cron runs then (process B). The order still failed before the break, so B would hold it,
+ // and the hold outlives the Retry's success. B must leave an order alone while someone holds its lock.
+ $gap=get_option('kunaki_wc_catch_up_last_gap');
+ $on=time()-HOUR_IN_SECONDS; update_option('kunaki_wc_catch_up_last_gap',['off'=>$on-3*DAY_IN_SECONDS,'on'=>$on],false);
+ update_option('mock_kunaki_mode','ok'); delete_option('kunaki_wc_circuit_breaker'); delete_option('mock_kunaki_log');
+ foreach(wc_get_orders(['status'=>['processing'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ $id=mk($ids['disc'],0,'processing');
+ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $q) ActionScheduler::store()->cancel_action($q);
+ $o=wc_get_order($id); $o->update_meta_data('_kunaki_fulfillment_error','Kunaki was unreachable.'); $o->update_meta_data('_kunaki_fulfillment_attempts',1); $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c',$on-4*DAY_IN_SECONDS)); $o->save();
+ // B runs while this process's Retry sends the order: on its request to Kunaki, before the mock answers it.
+ $b=null;
+ add_filter('pre_http_request',function($pre,$args) use(&$b){
+  if(null===$b && 0===strpos((string)$args['body'],'<Order>')){
+   $b='running';
+   $b=trim((string)shell_exec('wp --path=/var/www/html eval '.escapeshellarg('(new Kunaki_Order_Fulfillment())->retry_failed_orders(); echo "cron ok";').' 2>&1'));
+  }
+  return $pre;
+ },5,2);
+ $r=(new Kunaki_Order_Fulfillment())->prepare_for_retry($id);
+ t('retry in flight: the retry cron ran while the Retry was sending', 'cron ok'===$b, $b);
+ t('retry in flight: the Retry went through', true===$r, is_wp_error($r)?$r->get_error_message():$r);
+ // B wrote to the order, so it is read past this process's cache.
+ WC_Cache_Helper::invalidate_cache_group('orders'); clean_post_cache($id); $o=wc_get_order($id);
+ $held=array_filter(wc_get_order_notes(['order_id'=>$id]),fn($n)=>false!==strpos($n->content,'inactive for a day or more'));
+ t('retry in flight: the order is sent and not held as needing attention', 'yes'===$o->get_meta('_kunaki_submitted') && ''===(string)$o->get_meta('_kunaki_fulfillment_exhausted') && !$held, [$o->get_meta('_kunaki_submitted'),$o->get_meta('_kunaki_fulfillment_exhausted'),$o->get_meta('_kunaki_fulfillment_last_error')]);
+ if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false); else delete_option('kunaki_wc_catch_up_last_gap');
+ break;
+case 'cancelled_mid_batch':
+ // The retry cron loads its batch. Before it reaches an order, an admin cancels it (process B). The order keeps its failure
+ // message, and the cron must not send it.
+ $gap=get_option('kunaki_wc_catch_up_last_gap'); delete_option('kunaki_wc_catch_up_last_gap');
+ update_option('mock_kunaki_mode','ok'); delete_option('kunaki_wc_circuit_breaker'); delete_option('mock_kunaki_log');
+ foreach(wc_get_orders(['status'=>['processing'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ $id=mk($ids['disc'],0,'processing');
+ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $q) ActionScheduler::store()->cancel_action($q);
+ $o=wc_get_order($id); $o->update_meta_data('_kunaki_fulfillment_error','Kunaki was unreachable.'); $o->update_meta_data('_kunaki_fulfillment_attempts',1); $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c',time()-DAY_IN_SECONDS)); $o->save();
+ // B runs when the cron reads the long-break option: once, after its batch has loaded and before it goes through it.
+ $b=null;
+ add_filter('pre_option_kunaki_wc_catch_up_last_gap',function($pre) use($id,&$b){
+  if(null===$b){
+   $b='running';
+   $b=trim((string)shell_exec('wp --path=/var/www/html eval '.escapeshellarg('wc_get_order('.$id.')->update_status("cancelled"); echo "cancel ok";').' 2>&1'));
+  }
+  return $pre;
+ });
+ (new Kunaki_Order_Fulfillment())->retry_failed_orders();
+ // WooCommerce's cancellation email adds the container's harmless sendmail warning to B's output.
+ t('cancelled mid-batch: the order was cancelled while the cron had it in its batch', false!==strpos((string)$b,'cancel ok'), $b);
+ global $wpdb; $mlog=maybe_unserialize($wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name='mock_kunaki_log'"));
+ $sent=count(array_filter(is_array($mlog)?$mlog:[],fn($x)=>false!==strpos($x,'<Order>')));
+ WC_Cache_Helper::invalidate_cache_group('orders'); clean_post_cache($id); $o=wc_get_order($id);
+ t('cancelled mid-batch: the retry cron does not send it', 0===$sent && ''===(string)$o->get_meta('_kunaki_submitted'), [$sent,$o->get_status(),$o->get_meta('_kunaki_order_id')]);
+ if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
+ break;
 case 'updates':
  // Update notices from GitHub releases. kunaki-mock.php fakes GitHub: mock_github_release is the latest release it reports
  // (none means GitHub can't be reached), and mock_github_log is every URL it was asked for.
