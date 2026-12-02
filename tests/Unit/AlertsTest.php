@@ -484,7 +484,8 @@ class AlertsTest extends KunakiTestCase {
 		$this->assertSame( array(), $this->mails );
 		$this->assertCount( 1, $this->jobs );
 		$this->assertSame( Kunaki_Alerts::SEND_ACTION, $this->jobs[0]['hook'] );
-		$this->assertSame( array( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED, 2 ), $this->jobs[0]['args'] );
+		$this->assertSame( array( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED, 2 ), array_slice( $this->jobs[0]['args'], 0, 4 ) );
+		$this->assertEqualsWithDelta( time(), $this->jobs[0]['args'][4], 2, 'When it was put off.' );
 		$this->assertGreaterThanOrEqual( time() + \Kunaki_Order_Fulfillment::LOCK_TTL, $this->jobs[0]['when'] );
 		$this->assertTrue( $this->logged( 'Order alert put off' ) );
 	}
@@ -496,7 +497,8 @@ class AlertsTest extends KunakiTestCase {
 	 */
 	public function test_put_off_order_alert_is_sent_once_the_send_is_over_if_still_needed() {
 		$this->enable_alerts();
-		$this->add_order( 42, array( '_kunaki_fulfillment_last_error' => 'Connection timed out' ) );
+		// Failed an hour ago, before the alert was put off: nothing newer was recorded.
+		$this->add_order( 42, array( '_kunaki_fulfillment_last_error' => 'Connection timed out', '_kunaki_fulfillment_failed_at' => gmdate( 'c', time() - 3600 ) ) );
 		$this->rows['_kunaki_lock_42'] = (string) ( time() + 300 );
 		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED );
 		$this->assertSame( array(), $this->mails );
@@ -522,6 +524,56 @@ class AlertsTest extends KunakiTestCase {
 
 		$this->assertSame( array(), $this->mails );
 		$this->assertSame( array(), $this->jobs );
+	}
+
+	/**
+	 * The send recorded a result after the alert was put off. A failure that
+	 * holds the order raised its own alert, so this one would be an older copy
+	 * of the same news, under the earlier reason ("after 0 attempts", once
+	 * Retry has reset them).
+	 */
+	public function test_put_off_order_alert_is_not_sent_if_the_send_recorded_a_newer_result() {
+		$this->enable_alerts();
+		$this->add_order( 42, array( '_kunaki_fulfillment_failed_at' => gmdate( 'c', time() - 3600 ) ) );
+		$this->rows['_kunaki_lock_42'] = (string) ( time() + 300 );
+		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED );
+
+		// The Retry failed permanently a minute later: still held, with a new failure time.
+		unset( $this->rows['_kunaki_lock_42'] );
+		$this->add_order( 42, array( '_kunaki_fulfillment_last_error' => 'Invalid product', '_kunaki_fulfillment_failed_at' => gmdate( 'c', time() + 60 ) ) );
+		$this->run_jobs();
+
+		$this->assertSame( array(), $this->mails );
+		$this->assertSame( array(), $this->jobs );
+	}
+
+	/**
+	 * Put off again, the alert keeps the time it was first put off, so a result
+	 * recorded in between still counts.
+	 */
+	public function test_order_alert_put_off_twice_keeps_when_it_was_first_put_off() {
+		$this->enable_alerts();
+		$this->add_order( 42 );
+		$this->rows['_kunaki_lock_42'] = (string) ( time() + 300 );
+		$first_put_off                 = time() - 600;
+
+		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED, 1, $first_put_off );
+
+		$this->assertCount( 1, $this->jobs );
+		$this->assertSame( array( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED, 1, $first_put_off ), $this->jobs[0]['args'] );
+	}
+
+	/**
+	 * An alert that was never put off is about the failure that raised it, which
+	 * is the order's latest, so its time doesn't count against it.
+	 */
+	public function test_order_alert_not_put_off_is_sent_whatever_the_failure_time() {
+		$this->enable_alerts();
+		$this->add_order( 42, array( '_kunaki_fulfillment_failed_at' => gmdate( 'c', time() + 60 ) ) );
+
+		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_PERMANENT_FAILURE );
+
+		$this->assertCount( 1, $this->mails );
 	}
 
 	/**
@@ -1108,10 +1160,11 @@ class AlertsTest extends KunakiTestCase {
 		$this->assertNotFalse( has_action( 'kunaki_wc_send_alert', array( $alerts, 'execute_send' ) ) );
 	}
 
-	public function test_send_job_is_passed_the_resend_count() {
+	public function test_send_job_is_passed_the_resend_count_and_when_it_was_put_off() {
 		// Registered for fewer arguments, the count would be dropped and an
-		// alert that can't be delivered would be queued again for ever.
-		Actions\expectAdded( Kunaki_Alerts::SEND_ACTION )->once()->with( Mockery::type( 'array' ), 10, 4 );
+		// alert that can't be delivered would be queued again for ever, and a
+		// put-off alert would be sent after a newer one about the same order.
+		Actions\expectAdded( Kunaki_Alerts::SEND_ACTION )->once()->with( Mockery::type( 'array' ), 10, 5 );
 
 		( new Kunaki_Alerts() )->init();
 	}

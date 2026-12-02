@@ -139,6 +139,13 @@ case 'alerts':
  t('order alert is put off while the order is being sent', !$GLOBALS['mails'] && 1===count($pending()) && $next>=time()+4*MINUTE_IN_SECONDS, [$subjects(),count($pending()),$next,time()]);
  $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_lock_{$id}"]); $run_alerts();
  t('put-off order alert is sent once the send is over, as the order is still held', 1===count($GLOBALS['mails']) && 1===count($GLOBALS['slack']) && !$pending(), [$subjects(),count($pending())]);
+ // The send records a result of its own after the alert was put off (it fails permanently again, which raises its own
+ // alert), so the put-off one would be a second, older copy of the same news: only one is sent. The second's wait makes the
+ // new failure's time later than when the alert was put off, as a real send's would be.
+ $reset(); $id=$bad_order(); $wpdb->insert($wpdb->options,['option_name'=>"_kunaki_lock_{$id}",'option_value'=>(string)(time()+300),'autoload'=>'no']);
+ $run_alerts(); sleep(1); $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_lock_{$id}"]);
+ (new Kunaki_Order_Fulfillment())->handle_order_processing($id); $queued=count($pending()); $run_alerts();
+ t('put-off order alert is not sent when the send recorded a result that raised its own alert', 2===$queued && 1===count($GLOBALS['mails']) && 1===count($GLOBALS['slack']) && !$pending(), [$queued,$subjects(),count($pending())]);
 
  // Retries exhausted: the retry cron finds an order at the limit.
  $reset(); $id=mk($ids['disc'],0,'processing'); foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $a) ActionScheduler::store()->cancel_action($a);
