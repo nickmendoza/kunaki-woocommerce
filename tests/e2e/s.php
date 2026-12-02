@@ -132,6 +132,14 @@ case 'alerts':
  t('email says what went wrong', false!==strpos($GLOBALS['mails'][0]['message']??'','No matching Kunaki shipping method'), $GLOBALS['mails']);
  t('Slack gets the same alert', 1===count($GLOBALS['slack']) && 0===strpos($GLOBALS['slack'][0],'https://hooks.slack.com/'), $GLOBALS['slack']);
 
+ // An order alert whose job runs while the order is being sent (a lock row stands in for the send) is put off until the
+ // lock is over, then checked again. The send left the order held without an alert of its own, so it is sent then.
+ $reset(); $id=$bad_order(); global $wpdb; $wpdb->insert($wpdb->options,['option_name'=>"_kunaki_lock_{$id}",'option_value'=>(string)(time()+300),'autoload'=>'no']);
+ $run_alerts(); $next=as_next_scheduled_action('kunaki_wc_send_alert');
+ t('order alert is put off while the order is being sent', !$GLOBALS['mails'] && 1===count($pending()) && $next>=time()+4*MINUTE_IN_SECONDS, [$subjects(),count($pending()),$next,time()]);
+ $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_lock_{$id}"]); $run_alerts();
+ t('put-off order alert is sent once the send is over, as the order is still held', 1===count($GLOBALS['mails']) && 1===count($GLOBALS['slack']) && !$pending(), [$subjects(),count($pending())]);
+
  // Retries exhausted: the retry cron finds an order at the limit.
  $reset(); $id=mk($ids['disc'],0,'processing'); foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $a) ActionScheduler::store()->cancel_action($a);
  $o=wc_get_order($id); $o->update_meta_data('_kunaki_fulfillment_error','Connection timed out'); $o->update_meta_data('_kunaki_fulfillment_attempts',3); $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c',time()-DAY_IN_SECONDS)); $o->save();

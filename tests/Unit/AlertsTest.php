@@ -470,20 +470,95 @@ class AlertsTest extends KunakiTestCase {
 
 	/**
 	 * A Retry holds the order with "started, no result yet" while it sends, so
-	 * an alert that runs then would report that. Whatever the send ends in
-	 * raises its own alert if one is needed.
+	 * an alert that runs then would report that. It is checked again once the
+	 * send's lock is over, keeping its resend count.
 	 */
-	public function test_order_being_sent_is_not_alerted() {
+	public function test_order_being_sent_is_put_off_until_the_send_is_over() {
 		$this->enable_alerts();
 		$this->add_order( 42, array( '_kunaki_fulfillment_last_error' => 'A Retry of this order was started at 2026-12-01 14:02 and has not recorded a result.' ) );
 		$this->rows['_kunaki_lock_42'] = (string) ( time() + 300 );
 		$alerts = new Kunaki_Alerts();
 
-		$alerts->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED );
-		$alerts->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_PERMANENT_FAILURE );
+		$alerts->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED, 2 );
 
 		$this->assertSame( array(), $this->mails );
-		$this->assertSame( array(), $this->jobs, 'Dropped, not sent again later.' );
+		$this->assertCount( 1, $this->jobs );
+		$this->assertSame( Kunaki_Alerts::SEND_ACTION, $this->jobs[0]['hook'] );
+		$this->assertSame( array( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED, 2 ), $this->jobs[0]['args'] );
+		$this->assertGreaterThanOrEqual( time() + \Kunaki_Order_Fulfillment::LOCK_TTL, $this->jobs[0]['when'] );
+		$this->assertTrue( $this->logged( 'Order alert put off' ) );
+	}
+
+	/**
+	 * The send ended and the order is still held: killed, say, or it found no
+	 * Kunaki product, neither of which raises an alert of its own. The put-off
+	 * alert reports it.
+	 */
+	public function test_put_off_order_alert_is_sent_once_the_send_is_over_if_still_needed() {
+		$this->enable_alerts();
+		$this->add_order( 42, array( '_kunaki_fulfillment_last_error' => 'Connection timed out' ) );
+		$this->rows['_kunaki_lock_42'] = (string) ( time() + 300 );
+		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED );
+		$this->assertSame( array(), $this->mails );
+
+		unset( $this->rows['_kunaki_lock_42'] );
+		$this->run_jobs();
+
+		$this->assertCount( 1, $this->mails );
+		$this->assertStringContainsString( 'Connection timed out', $this->mails[0]['body'] );
+		$this->assertSame( array(), $this->jobs );
+	}
+
+	public function test_put_off_order_alert_is_not_sent_if_the_send_cleared_the_hold() {
+		$this->enable_alerts();
+		$this->add_order( 42 );
+		$this->rows['_kunaki_lock_42'] = (string) ( time() + 300 );
+		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_PERMANENT_FAILURE );
+
+		// The send succeeded, or failed retryably: either way the order is no longer held.
+		unset( $this->rows['_kunaki_lock_42'] );
+		$this->add_order( 42, array( '_kunaki_fulfillment_exhausted' => '' ) );
+		$this->run_jobs();
+
+		$this->assertSame( array(), $this->mails );
+		$this->assertSame( array(), $this->jobs );
+	}
+
+	/**
+	 * @dataProvider put_off_not_queued
+	 */
+	public function test_order_alert_that_cannot_be_put_off_is_sent_now( $schedule_return, $schedule_throws ) {
+		$this->enable_alerts();
+		$this->add_order( 42 );
+		$this->rows['_kunaki_lock_42'] = (string) ( time() + 300 );
+		$this->schedule_return         = $schedule_return;
+		$this->schedule_throws         = $schedule_throws;
+
+		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED );
+
+		$this->assertCount( 1, $this->mails, 'Better an alert that says a Retry has no result yet than none.' );
+		$this->assertTrue( $this->logged( 'could not be put off' ) );
+	}
+
+	public static function put_off_not_queued() {
+		return array(
+			'Action Scheduler returns 0' => array( 0, false ),
+			'Action Scheduler throws'    => array( 456, true ),
+		);
+	}
+
+	/**
+	 * Only order alerts wait for the order's send.
+	 */
+	public function test_password_alert_is_not_put_off_by_an_order_lock() {
+		$this->enable_alerts();
+		$this->options['kunaki_wc_decrypt_failed'] = 'yes';
+		$this->rows['_kunaki_lock_0']              = (string) ( time() + 300 );
+
+		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_PASSWORD );
+
+		$this->assertCount( 1, $this->mails );
+		$this->assertSame( array(), $this->jobs );
 	}
 
 	/**
@@ -502,9 +577,12 @@ class AlertsTest extends KunakiTestCase {
 
 		$this->assertCount( 1, $this->mails );
 
-		// The flag is only for that send: a queued job afterwards, with the lock still held, is dropped.
+		$this->assertSame( array(), $this->jobs, 'Not put off.' );
+
+		// The flag is only for that send: a queued job afterwards, with the lock still held, is put off.
 		$alerts->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_PERMANENT_FAILURE );
 		$this->assertCount( 1, $this->mails );
+		$this->assertCount( 1, $this->jobs );
 	}
 
 	public function test_order_whose_send_lock_has_expired_is_alerted() {

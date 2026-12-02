@@ -32,6 +32,9 @@ class Kunaki_Order_Fulfillment {
 	const SUBMIT_ACTION = 'kunaki_wc_submit_order';
 	const ACTION_GROUP  = 'kunaki-woocommerce';
 
+	/** How long an order's submission lock lasts. A send killed while holding it blocks others this long. */
+	const LOCK_TTL = 5 * MINUTE_IN_SECONDS;
+
 	public function init() {
 		add_action( 'woocommerce_order_status_processing', array( $this, 'queue_order_submission' ), 10, 1 );
 		add_action( self::SUBMIT_ACTION, array( $this, 'run_queued_submission' ), 10, 1 );
@@ -260,7 +263,7 @@ class Kunaki_Order_Fulfillment {
 		// Acquire an atomic lock to prevent concurrent submissions.
 		// Uses a single row in wp_options with the expiry timestamp as the value.
 		$lock_option = '_kunaki_lock_' . $order_id;
-		$lock_expiry = time() + 5 * MINUTE_IN_SECONDS;
+		$lock_expiry = time() + self::LOCK_TTL;
 
 		// Atomically delete any expired lock (no SELECT-then-DELETE race).
 		$wpdb->query( $wpdb->prepare(

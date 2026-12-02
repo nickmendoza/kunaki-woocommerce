@@ -243,6 +243,10 @@ class Kunaki_Alerts {
 		// uncaught, it would skip the handling below for an alert that reached
 		// nobody, and an outage would stay flagged as reported.
 		try {
+			if ( self::EVENT_ORDER === $event && $this->check_order_again_after_send( (int) $order_id, (string) $reason, (int) $resends ) ) {
+				return;
+			}
+
 			$message = $this->build_message( (string) $event, (int) $order_id, (string) $reason );
 			if ( null === $message ) {
 				Kunaki_Logger::info( 'Alert not sent: the problem was dealt with before it could be sent, or the order no longer exists.', array( 'event' => $event, 'order_id' => $order_id ) );
@@ -281,6 +285,47 @@ class Kunaki_Alerts {
 		if ( ! $delivered && in_array( $event, array( self::EVENT_ORDER, self::EVENT_PASSWORD, self::EVENT_CATCH_UP ), true ) ) {
 			$this->resend_later( (string) $event, (int) $order_id, (string) $reason, (int) $resends );
 		}
+	}
+
+	/**
+	 * Put off an order alert while the order is being sent.
+	 *
+	 * A Retry holds the order with a "started, no result yet" message until the
+	 * send ends, so a message built now would report that. Once the send's lock
+	 * can no longer be held, the job runs again, and whatever the send recorded
+	 * decides whether there is still anything to report. It is put off, not
+	 * dropped: a send can end without an alert of its own while the order stays
+	 * held (killed, or finding no Kunaki product on it).
+	 *
+	 * Not for an alert sent now by the process that raised it: that describes
+	 * what it has just recorded, maybe while it holds the order's lock itself.
+	 *
+	 * @param int    $order_id Order ID.
+	 * @param string $reason   One of the REASON_* constants.
+	 * @param int    $resends  How many times this alert has already been sent again. Kept as it is.
+	 * @return bool True if the alert was put off. False to build and send it now.
+	 */
+	private function check_order_again_after_send( $order_id, $reason, $resends ) {
+		if ( $this->sending_now || ! Kunaki_Order_Fulfillment::submission_in_progress( $order_id ) ) {
+			return false;
+		}
+
+		$context = array( 'order_id' => $order_id, 'reason' => $reason );
+		if ( function_exists( 'as_schedule_single_action' ) ) {
+			try {
+				$queued = as_schedule_single_action( time() + Kunaki_Order_Fulfillment::LOCK_TTL, self::SEND_ACTION, array( self::EVENT_ORDER, $order_id, $reason, $resends ), self::ACTION_GROUP );
+			} catch ( \Throwable $e ) {
+				$queued = $this->not_queued( $e );
+			}
+			if ( $queued ) {
+				Kunaki_Logger::info( 'Order alert put off: the order is being sent. It is checked again once the send is over.', $context );
+				return true;
+			}
+		}
+
+		// Better a message that says a Retry has no result yet than no alert.
+		Kunaki_Logger::info( 'Order alert could not be put off while the order is being sent. Sending it now.', $context );
+		return false;
 	}
 
 	/**
@@ -421,18 +466,6 @@ class Kunaki_Alerts {
 		// which also clears the details below, or by cancelling or refunding it,
 		// which leaves nothing to retry. Nothing to report then. The statuses
 		// are the ones the dashboard counts under "Action needed".
-		//
-		// Also nothing while the order is being sent: a Retry holds it with a
-		// "started, no result yet" message until it ends. However the send ends
-		// raises its own alert if one is needed (a permanent failure at once,
-		// a retryable one when the retry cron holds it again). A send killed
-		// just now leaves it held with no alert, but whoever clicked Retry saw
-		// that request fail. Not for an alert sent now by the process that
-		// raised it: that describes what it has just recorded, maybe while it
-		// holds the order's lock itself.
-		if ( ! $this->sending_now && Kunaki_Order_Fulfillment::submission_in_progress( $order_id ) ) {
-			return null;
-		}
 		$still_needed = self::REASON_DECLINED === $reason
 			? 'DECLINED' === $order->get_meta( Kunaki_Order_Fulfillment::META_KUNAKI_STATUS ) && $order->has_status( array( 'processing', 'on-hold' ) )
 			: 'yes' === $order->get_meta( Kunaki_Order_Fulfillment::META_FULFILLMENT_EXHAUSTED ) && $order->has_status( 'processing' );
