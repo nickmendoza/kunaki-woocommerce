@@ -121,6 +121,32 @@ class DashboardWidgetTest extends KunakiTestCase {
 		$this->assertMatchesRegularExpression( '/Action needed.*?>2</', $html );
 	}
 
+	public function test_render_leaves_a_sent_order_out_of_action_needed() {
+		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( '' );
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+		Functions\when( 'admin_url' )->returnArg();
+
+		// Order 7 was sent but a race left it marked held: the Failures page
+		// doesn't list it, so it isn't counted. Order 5 was sent and declined: it is.
+		Functions\expect( 'wc_get_orders' )
+			->times( 6 )
+			->andReturn(
+				array( 5, 7 ), // submitted
+				array(),       // shipped
+				array( 6, 7 ), // exhausted
+				array( 5 ),    // declined
+				array(),       // retrying
+				array()        // estimator (no data)
+			);
+
+		ob_start();
+		$this->widget->render_widget();
+		$html = ob_get_clean();
+
+		$this->assertMatchesRegularExpression( '/Action needed.*?>2</', $html );
+	}
+
 	public function test_render_uses_transient_cache() {
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( '' );
 		Functions\when( 'admin_url' )->returnArg();

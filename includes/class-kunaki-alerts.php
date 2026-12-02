@@ -59,6 +59,9 @@ class Kunaki_Alerts {
 	const SEVERITY_DANGER = 'danger';
 	const SEVERITY_GOOD   = 'good';
 
+	/** @var bool True while dispatch() sends an alert in the process that raised it, not as a queued job. */
+	private $sending_now = false;
+
 	public function init() {
 		add_action( 'kunaki_wc_circuit_breaker_opened', array( $this, 'handle_circuit_opened' ), 10, 0 );
 		add_action( 'kunaki_wc_circuit_breaker_closed', array( $this, 'handle_circuit_closed' ), 10, 0 );
@@ -192,7 +195,12 @@ class Kunaki_Alerts {
 			Kunaki_Logger::info( 'Alert could not be queued. Sending it now.', array( 'event' => $event ) );
 		}
 
-		$this->execute_send( ...$args );
+		$this->sending_now = true;
+		try {
+			$this->execute_send( ...$args );
+		} finally {
+			$this->sending_now = false;
+		}
 	}
 
 	/**
@@ -413,6 +421,18 @@ class Kunaki_Alerts {
 		// which also clears the details below, or by cancelling or refunding it,
 		// which leaves nothing to retry. Nothing to report then. The statuses
 		// are the ones the dashboard counts under "Action needed".
+		//
+		// Also nothing while the order is being sent: a Retry holds it with a
+		// "started, no result yet" message until it ends. However the send ends
+		// raises its own alert if one is needed (a permanent failure at once,
+		// a retryable one when the retry cron holds it again). A send killed
+		// just now leaves it held with no alert, but whoever clicked Retry saw
+		// that request fail. Not for an alert sent now by the process that
+		// raised it: that describes what it has just recorded, maybe while it
+		// holds the order's lock itself.
+		if ( ! $this->sending_now && Kunaki_Order_Fulfillment::submission_in_progress( $order_id ) ) {
+			return null;
+		}
 		$still_needed = self::REASON_DECLINED === $reason
 			? 'DECLINED' === $order->get_meta( Kunaki_Order_Fulfillment::META_KUNAKI_STATUS ) && $order->has_status( array( 'processing', 'on-hold' ) )
 			: 'yes' === $order->get_meta( Kunaki_Order_Fulfillment::META_FULFILLMENT_EXHAUSTED ) && $order->has_status( 'processing' );

@@ -1517,6 +1517,10 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			->with( '_kunaki_fulfillment_failed_at', Mockery::type( 'string' ) )->once();
 		$order->shouldReceive( 'update_meta_data' )
 			->with( '_kunaki_fulfillment_attempts', 1 )->once();
+		// Restored as retrying, so a hold left by the failed save is cleared:
+		// a Retry's "started, no result" hold, for one.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 
 		$marker = (object) array(
@@ -1665,6 +1669,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		$order->shouldReceive( 'delete_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
 		$order->shouldReceive( 'save_meta_data' )->once()
 			->andThrow( new \RuntimeException( 'DB down' ) );
 
@@ -2251,12 +2256,12 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_prepare_for_retry_save_throws_returns_wp_error() {
-		$order = $this->create_order_mock();
+		$order = $this->create_submittable_order();
+		Functions\when( 'get_post_meta' )->justReturn( 'PXZZ111111' );
+		$this->mock_wpdb_lock( true );
 		$order->shouldReceive( 'get_status' )->andReturn( 'processing' );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_order_status' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_needs_shipping' )->andReturn( '' );
-		$order->shouldReceive( 'get_items' )->andReturn( array() );
 		// The hold: three keys set, two deleted, then the save that throws.
 		$order->shouldReceive( 'update_meta_data' )->times( 3 );
 		$order->shouldReceive( 'delete_meta_data' )->times( 2 );

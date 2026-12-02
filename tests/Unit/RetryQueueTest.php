@@ -2,6 +2,7 @@
 
 namespace Kunaki\Tests\Unit;
 
+use Brain\Monkey\Actions;
 use Brain\Monkey\Functions;
 use Mockery;
 use Kunaki_Order_Fulfillment;
@@ -204,54 +205,22 @@ class RetryQueueTest extends KunakiTestCase {
 	}
 
 	public function test_prepare_for_retry_succeeds_when_submission_works() {
-		// First wc_get_order call — initial load in prepare_for_retry.
-		$order = Mockery::mock( 'WC_Order' );
-		$order->shouldReceive( 'get_id' )->andReturn( 100 );
-		$order->shouldReceive( 'get_status' )->andReturn( 'processing' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_order_status' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_needs_shipping' )->andReturn( '' );
-		$order->shouldReceive( 'get_items' )->andReturn( array() );
-		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
-		$order->shouldReceive( 'delete_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
-		$order->shouldReceive( 'save' )->zeroOrMoreTimes();
-		$order->shouldReceive( 'add_order_note' )->zeroOrMoreTimes();
+		$this->create_retry_order( array(
+			'_kunaki_fulfillment_error'    => 'API down',
+			'_kunaki_fulfillment_attempts' => 1,
+		), true );
 
-		// Second wc_get_order call — re-fetch after handle_order_processing.
-		$order_after = Mockery::mock( 'WC_Order' );
-		$order_after->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( 'yes' );
-
-		Functions\expect( 'wc_get_order' )->with( 100 )->andReturn( $order, $order, $order_after );
-		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
-
-		$this->mock_wpdb_lock( true );
-
-		$result = $this->fulfillment->prepare_for_retry( 100 );
-
-		$this->assertTrue( $result );
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+		$this->assertSame( 'KUN777', $this->saved['_kunaki_order_id'] );
+		$this->assertSame( 'yes', $this->saved['_kunaki_submitted'] );
 	}
 
 	public function test_prepare_for_retry_returns_error_on_failure() {
-		$order = Mockery::mock( 'WC_Order' );
-		$order->shouldReceive( 'get_id' )->andReturn( 100 );
-		$order->shouldReceive( 'get_status' )->andReturn( 'processing' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_order_status' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_needs_shipping' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_error' )->andReturn( 'Some error' );
-		$order->shouldReceive( 'get_items' )->andReturn( array() );
-		$order->shouldReceive( 'delete_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
-		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
-		$order->shouldReceive( 'save' )->zeroOrMoreTimes();
-		$order->shouldReceive( 'add_order_note' )->zeroOrMoreTimes();
-
-		// Re-fetch returns same order (still not submitted).
-		Functions\expect( 'wc_get_order' )->with( 100 )->andReturn( $order );
-		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
-
-		$this->mock_wpdb_lock( true );
+		$this->create_retry_order( array(
+			'_kunaki_fulfillment_error'    => 'Some error',
+			'_kunaki_fulfillment_attempts' => 1,
+		), true );
+		$this->kunaki_answers( new WP_Error( 'http_request_failed', 'Connection timed out' ) );
 
 		$result = $this->fulfillment->prepare_for_retry( 100 );
 
@@ -340,23 +309,81 @@ class RetryQueueTest extends KunakiTestCase {
 	}
 
 	/**
-	 * A double-click, or a second click within five minutes of a Retry that was
-	 * killed (its lock is still there): nothing is sent, and the message says
-	 * a Retry is under way, with when it started.
+	 * A second click (another tab), a click within five minutes of a Retry that
+	 * was killed (its lock is still there), or a click while the retry cron is
+	 * sending the order: nothing is sent and nothing is written. The hold of
+	 * the Retry that may have reached Kunaki keeps its start time, and a copy
+	 * of the order loaded before this click can still clear what it finds.
 	 */
-	public function test_retry_that_finds_the_lock_taken_says_a_retry_is_under_way() {
-		$order = $this->create_retry_order( array(
+	public function test_retry_while_the_order_is_being_sent_writes_nothing() {
+		$meta = array(
 			'_kunaki_fulfillment_exhausted'  => 'yes',
-			'_kunaki_fulfillment_last_error' => 'Retries exhausted: Kunaki was unreachable.',
-		), true );
-		$this->mock_wpdb_lock( false );
+			'_kunaki_fulfillment_last_error' => 'A Retry of this order was started at 2026-12-01 13:58 and has not recorded a result.',
+			'_kunaki_fulfillment_failed_at'  => '2026-12-01T18:58:00+00:00',
+		);
+		$this->create_retry_order( $meta, true );
+		$this->mock_wpdb_lock( false, time() + 120 );
 		Functions\expect( 'wp_remote_post' )->never();
 
 		$result = $this->fulfillment->prepare_for_retry( 100 );
 
 		$this->assertInstanceOf( WP_Error::class, $result );
-		$this->assertStringContainsString( 'was started at 2026-12-01 14:02 and has not recorded a result', $result->get_error_message() );
+		$this->assertSame( 'in_progress', $result->get_error_code() );
+		$this->assertStringContainsString( 'started in the last 5 minutes and has not recorded a result yet, so nothing was sent again', $result->get_error_message() );
+		$this->assertSame( 0, $this->saves );
+		$this->assertSame( $meta, $this->meta, 'Nothing changed on the order, saved or not.' );
+	}
+
+	public function test_retry_while_the_cron_sends_a_retrying_order_leaves_it_retrying() {
+		$meta = array(
+			'_kunaki_fulfillment_error'    => 'Connection timed out',
+			'_kunaki_fulfillment_attempts' => 2,
+		);
+		$order = $this->create_retry_order( $meta, true );
+		$this->mock_wpdb_lock( false, time() + 120 );
+		Functions\expect( 'wp_remote_post' )->never();
+
+		$this->assertSame( 'in_progress', $this->fulfillment->prepare_for_retry( 100 )->get_error_code() );
+		$this->assertSame( 0, $this->saves );
+		$this->assertSame( 'retrying', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+	}
+
+	public function test_retry_with_an_expired_lock_sends_the_order() {
+		$this->create_retry_order( array(
+			'_kunaki_fulfillment_exhausted'  => 'yes',
+			'_kunaki_fulfillment_last_error' => 'A Retry of this order was started at 2026-12-01 13:50 and has not recorded a result.',
+		), true );
+		// Left by a Retry that was killed more than 5 minutes ago.
+		$this->mock_wpdb_lock( true, time() - 60 );
+
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+		$this->assertSame( 'KUN777', $this->saved['_kunaki_order_id'] );
+	}
+
+	/**
+	 * The product was deleted, or its Kunaki ID removed, since the order failed.
+	 * Sending would return without a result and leave the hold saying the Retry
+	 * was interrupted. It is held with the real reason instead.
+	 */
+	public function test_retry_with_no_kunaki_product_left_is_held_with_the_reason() {
+		$order = $this->create_retry_order( array(
+			'_kunaki_fulfillment_exhausted'  => 'yes',
+			'_kunaki_fulfillment_last_error' => 'Kunaki rejected the product.',
+			'_kunaki_fulfillment_error'      => 'Kunaki rejected the product.',
+		), true );
+		Functions\when( 'get_post_meta' )->justReturn( '' );
+		Functions\expect( 'wp_remote_post' )->never();
+		// The admin is reading the answer: no alert as well.
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$result = $this->fulfillment->prepare_for_retry( 100 );
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'no_kunaki_products', $result->get_error_code() );
+		$this->assertStringContainsString( 'None of the products on this order has a Kunaki Product ID', $result->get_error_message() );
 		$this->assertSame( 'exhausted', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+		$this->assertSame( $result->get_error_message(), $this->saved['_kunaki_fulfillment_last_error'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_error', $this->saved );
 	}
 
 	/**
@@ -516,23 +543,7 @@ class RetryQueueTest extends KunakiTestCase {
 		Functions\expect( 'check_ajax_referer' )->once()->with( 'kunaki_retry_order', 'nonce' );
 		Functions\expect( 'current_user_can' )->once()->with( 'manage_woocommerce' )->andReturn( true );
 
-		$order = Mockery::mock( 'WC_Order' );
-		$order->shouldReceive( 'get_id' )->andReturn( 100 );
-		$order->shouldReceive( 'get_status' )->andReturn( 'processing' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_order_status' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '', 'yes' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_needs_shipping' )->andReturn( '' );
-		$order->shouldReceive( 'get_items' )->andReturn( array() );
-		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
-		$order->shouldReceive( 'delete_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
-		$order->shouldReceive( 'save' )->zeroOrMoreTimes();
-		$order->shouldReceive( 'add_order_note' )->zeroOrMoreTimes();
-
-		Functions\expect( 'wc_get_order' )->with( 100 )->andReturn( $order );
-		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
-
-		$this->mock_wpdb_lock( true );
+		$this->create_retry_order( array( '_kunaki_fulfillment_error' => 'API down' ), true );
 
 		$test = $this;
 		Functions\expect( 'wp_send_json_success' )->once()->andReturnUsing( function ( $data ) use ( $test ) {
@@ -653,42 +664,21 @@ class RetryQueueTest extends KunakiTestCase {
 	}
 
 	public function test_prepare_for_retry_resubmits_declined_order() {
-		$deleted_meta = array();
-		$notes        = array();
-
-		$order = Mockery::mock( 'WC_Order' );
-		$order->shouldReceive( 'get_id' )->andReturn( 100 );
-		$order->shouldReceive( 'get_status' )->andReturn( 'processing' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_order_status' )->andReturn( 'DECLINED' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_order_id' )->andReturn( 'KUNOLD' );
-		// Submitted flag is cleared by the reset; the re-fetched order reports the new submission.
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_needs_shipping' )->andReturn( '' );
-		$order->shouldReceive( 'get_items' )->andReturn( array() );
-		$order->shouldReceive( 'delete_meta_data' )->andReturnUsing( function ( $key ) use ( &$deleted_meta ) {
-			$deleted_meta[] = $key;
-		} );
-		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
-		$order->shouldReceive( 'save' )->once();
-		$order->shouldReceive( 'add_order_note' )->andReturnUsing( function ( $note ) use ( &$notes ) {
-			$notes[] = $note;
-		} );
-
-		$order_after = Mockery::mock( 'WC_Order' );
-		$order_after->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( 'yes' );
-
-		Functions\expect( 'wc_get_order' )->with( 100 )->andReturn( $order, $order, $order_after );
-		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
-		$this->mock_wpdb_lock( true );
+		$this->create_retry_order( array(
+			'_kunaki_order_status' => 'DECLINED',
+			'_kunaki_order_id'     => 'KUNOLD',
+			'_kunaki_submitted'    => 'yes',
+			'_kunaki_tracking_id'  => '1Z999',
+		), true );
 
 		$result = $this->fulfillment->prepare_for_retry( 100 );
 
 		$this->assertTrue( $result );
-		foreach ( array( '_kunaki_order_id', '_kunaki_submitted', '_kunaki_order_status', '_kunaki_tracking_id' ) as $key ) {
-			$this->assertContains( $key, $deleted_meta );
-		}
-		$this->assertStringContainsString( 'KUNOLD', implode( ' ', $notes ) );
+		// The declined order's details are gone, and the new Kunaki order is recorded.
+		$this->assertSame( 'KUN777', $this->saved['_kunaki_order_id'] );
+		$this->assertArrayNotHasKey( '_kunaki_order_status', $this->saved );
+		$this->assertArrayNotHasKey( '_kunaki_tracking_id', $this->saved );
+		$this->assertStringContainsString( 'KUNOLD', implode( ' ', $this->notes ) );
 	}
 
 	public function test_prepare_for_retry_rejects_declined_order_not_in_processing() {
@@ -1190,12 +1180,20 @@ class RetryQueueTest extends KunakiTestCase {
 		Functions\when( 'wp_remote_retrieve_body' )->justReturn( is_wp_error( $answer ) ? '' : $answer );
 	}
 
-	private function mock_wpdb_lock( $acquired = true ) {
+	/**
+	 * @param bool     $acquired    Whether the lock INSERT wins.
+	 * @param int|null $lock_expiry The expiry an existing lock row holds, or null for none.
+	 */
+	private function mock_wpdb_lock( $acquired = true, $lock_expiry = null ) {
 		$wpdb = Mockery::mock( 'wpdb' );
 		$wpdb->options = 'wp_options';
-		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( function () { return 'prepared_query'; } );
+		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( function ( $query, ...$args ) {
+			return 'prepared_query' . ( $args ? ':' . $args[0] : '' );
+		} );
 		$wpdb->shouldReceive( 'query' )->andReturn( $acquired ? 1 : 0 );
-		$wpdb->shouldReceive( 'get_var' )->andReturn( null );
+		$wpdb->shouldReceive( 'get_var' )->andReturnUsing( function ( $prepared ) use ( $lock_expiry ) {
+			return null !== $lock_expiry && 0 === strpos( (string) $prepared, 'prepared_query:_kunaki_lock_' ) ? (string) $lock_expiry : null;
+		} );
 		$wpdb->shouldReceive( 'delete' )->andReturn( true );
 		$wpdb->shouldReceive( 'get_results' )->andReturn( array() );
 		$wpdb->shouldReceive( 'esc_like' )->andReturnUsing( function ( $text ) { return $text; } );

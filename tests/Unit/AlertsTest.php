@@ -469,6 +469,56 @@ class AlertsTest extends KunakiTestCase {
 	}
 
 	/**
+	 * A Retry holds the order with "started, no result yet" while it sends, so
+	 * an alert that runs then would report that. Whatever the send ends in
+	 * raises its own alert if one is needed.
+	 */
+	public function test_order_being_sent_is_not_alerted() {
+		$this->enable_alerts();
+		$this->add_order( 42, array( '_kunaki_fulfillment_last_error' => 'A Retry of this order was started at 2026-12-01 14:02 and has not recorded a result.' ) );
+		$this->rows['_kunaki_lock_42'] = (string) ( time() + 300 );
+		$alerts = new Kunaki_Alerts();
+
+		$alerts->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED );
+		$alerts->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_PERMANENT_FAILURE );
+
+		$this->assertSame( array(), $this->mails );
+		$this->assertSame( array(), $this->jobs, 'Dropped, not sent again later.' );
+	}
+
+	/**
+	 * When the alert can't be queued, the send that held the order sends it at
+	 * once, still holding the order's lock. That alert is about what it has just
+	 * recorded, so its own lock mustn't stop it.
+	 */
+	public function test_order_alert_sent_at_once_by_the_send_holding_the_lock_is_sent() {
+		$this->enable_alerts();
+		$this->add_order( 42 );
+		$this->rows['_kunaki_lock_42'] = (string) ( time() + 300 );
+		$this->enqueue_return          = 0;
+
+		$alerts = new Kunaki_Alerts();
+		$alerts->handle_order_needs_attention( 42, Kunaki_Alerts::REASON_PERMANENT_FAILURE );
+
+		$this->assertCount( 1, $this->mails );
+
+		// The flag is only for that send: a queued job afterwards, with the lock still held, is dropped.
+		$alerts->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_PERMANENT_FAILURE );
+		$this->assertCount( 1, $this->mails );
+	}
+
+	public function test_order_whose_send_lock_has_expired_is_alerted() {
+		$this->enable_alerts();
+		$this->add_order( 42 );
+		// Left by a send that was killed: it expired, so nothing is sending the order.
+		$this->rows['_kunaki_lock_42'] = (string) ( time() - 60 );
+
+		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED );
+
+		$this->assertCount( 1, $this->mails );
+	}
+
+	/**
 	 * @dataProvider orders_nobody_can_retry
 	 */
 	public function test_order_cancelled_or_refunded_before_sending_is_not_alerted( $reason, $status ) {

@@ -174,7 +174,8 @@ class Kunaki_Dashboard_Widget {
 
 		return array(
 			'fulfilling'        => count( array_diff( $submitted, $shipped, $declined ) ),
-			'action_needed'     => count( array_unique( array_merge( $exhausted, $declined ) ) ),
+			// A sent order isn't listed even if a race left it marked held.
+			'action_needed'     => count( array_unique( array_merge( array_diff( $exhausted, $submitted ), $declined ) ) ),
 			'retrying'          => count( $retrying ),
 			'ready_to_complete' => count( $shipped ),
 		);
