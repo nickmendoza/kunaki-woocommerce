@@ -505,9 +505,16 @@ class Kunaki_Order_Fulfillment {
 		$attempts = (int) $order->get_meta( self::META_FULFILLMENT_ATTEMPTS );
 		$order->update_meta_data( self::META_FULFILLMENT_FAILED, gmdate( 'c' ) );
 		if ( ! $skip_increment ) {
-			$order->update_meta_data( self::META_FULFILLMENT_ATTEMPTS, $attempts + 1 );
+			$attempts++;
+			$order->update_meta_data( self::META_FULFILLMENT_ATTEMPTS, $attempts );
 		}
-		if ( $permanent ) {
+
+		// The failure that uses up the last attempt holds the order now. Left
+		// retrying, it would say "Retrying automatically" until the next cron
+		// run, up to a whole sync interval, with its alert waiting as long.
+		$exhausted = ! $skip_increment && $attempts >= self::max_retries();
+
+		if ( $permanent || $exhausted ) {
 			// Permanent failures go straight to "needs attention". The message is
 			// kept under LAST_ERROR (not ERROR) so the order stays out of the
 			// retry cron's ERROR EXISTS query and can't starve retryable orders.
@@ -568,10 +575,51 @@ class Kunaki_Order_Fulfillment {
 		}
 
 		// Only once the exhausted state is saved. If it wasn't, the durable
-		// marker brings the order back, and its eventual exhaustion alerts then.
-		if ( $permanent && $saved && $alert ) {
-			self::notify_needs_attention( $order->get_id(), 'permanent_failure', $error_message );
+		// marker brings the order back as retrying, so it isn't out of retries
+		// yet: its eventual exhaustion notes and alerts then.
+		if ( ! $saved ) {
+			return;
 		}
+		if ( $exhausted ) {
+			$this->note_retries_exhausted( $order );
+		}
+		if ( $permanent && $alert ) {
+			self::notify_needs_attention( $order->get_id(), 'permanent_failure', $error_message );
+		} elseif ( $exhausted ) {
+			self::notify_needs_attention( $order->get_id(), 'retries_exhausted', $error_message );
+		}
+	}
+
+	/**
+	 * The most attempts an order gets before it waits for a person.
+	 *
+	 * @return int
+	 */
+	private static function max_retries() {
+		$max_retries = absint( get_option( 'kunaki_wc_max_retries', 3 ) );
+		return $max_retries < 1 ? 3 : $max_retries;
+	}
+
+	/**
+	 * Note on the order, and in the log, that it has used up its attempts.
+	 *
+	 * @param WC_Order $order WooCommerce order.
+	 */
+	private function note_retries_exhausted( $order ) {
+		$max_retries = self::max_retries();
+		try {
+			$order->add_order_note(
+				sprintf(
+					/* translators: %d: max retry count */
+					__( 'Kunaki fulfillment: all %d automatic retries exhausted. Manual intervention required.', 'kunaki-woocommerce' ),
+					$max_retries
+				),
+				false
+			);
+		} catch ( \Throwable $_ ) {
+			// Best effort — log entry below is the fallback.
+		}
+		Kunaki_Logger::info( 'Max retries exhausted. Requires manual intervention.', array( 'order_id' => $order->get_id(), 'max_retries' => $max_retries ) );
 	}
 
 	/**
@@ -836,10 +884,7 @@ class Kunaki_Order_Fulfillment {
 	 * Cron handler: retry orders that failed submission and haven't exceeded max retries.
 	 */
 	public function retry_failed_orders() {
-		$max_retries = absint( get_option( 'kunaki_wc_max_retries', 3 ) );
-		if ( $max_retries < 1 ) {
-			$max_retries = 3;
-		}
+		$max_retries = self::max_retries();
 
 		Kunaki_Logger::info( 'Starting failed order retry.', array( 'max_retries' => $max_retries ) );
 
@@ -901,6 +946,11 @@ class Kunaki_Order_Fulfillment {
 
 			$attempts = (int) $order->get_meta( self::META_FULFILLMENT_ATTEMPTS );
 			if ( $attempts >= $max_retries ) {
+				// record_failure() holds an order on the failure that uses its last
+				// attempt. This is for one it couldn't: the max attempts setting was
+				// lowered, the order was restored from its durable marker, or it was
+				// left retrying by version 1.5.1 or older.
+				//
 				// Move the message to LAST_ERROR so the admin can still see it,
 				// while the order drops out of the ERROR EXISTS retry query.
 				$last_error = (string) $order->get_meta( self::META_FULFILLMENT_ERROR );
@@ -914,19 +964,7 @@ class Kunaki_Order_Fulfillment {
 					// Will be caught again next cron run, which alerts then.
 					$saved = false;
 				}
-				try {
-					$order->add_order_note(
-						sprintf(
-							/* translators: %d: max retry count */
-							__( 'Kunaki fulfillment: all %d automatic retries exhausted. Manual intervention required.', 'kunaki-woocommerce' ),
-							$max_retries
-						),
-						false
-					);
-				} catch ( \Throwable $_ ) {
-					// Best effort — log entry below is the fallback.
-				}
-				Kunaki_Logger::info( 'Max retries exhausted. Requires manual intervention.', array( 'order_id' => $order->get_id(), 'max_retries' => $max_retries ) );
+				$this->note_retries_exhausted( $order );
 				if ( $saved ) {
 					self::notify_needs_attention( $order->get_id(), 'retries_exhausted', $last_error );
 				}
@@ -1125,7 +1163,9 @@ class Kunaki_Order_Fulfillment {
 		if ( ! Kunaki_API_Client::is_supported_country( $country_code ) ) {
 			return new \WP_Error(
 				'kunaki_no_shipping_options',
-				__( "Kunaki does not ship to this order's country, so it can't be sent to Kunaki.", 'kunaki-woocommerce' )
+				// Not "Kunaki doesn't ship there": the store may have taken the
+				// country off with the kunaki_wc_supported_countries filter.
+				__( "Discs can't be shipped to this order's country, so it can't be sent to Kunaki.", 'kunaki-woocommerce' )
 			);
 		}
 

@@ -3,6 +3,7 @@
 namespace Kunaki\Tests\Unit;
 
 use Brain\Monkey\Actions;
+use Brain\Monkey\Filters;
 use Brain\Monkey\Functions;
 use Mockery;
 use Kunaki_Order_Fulfillment;
@@ -54,6 +55,9 @@ class RetryQueueTest extends KunakiTestCase {
 
 	/** @var string[] Options deleted. */
 	public $deleted_options = array();
+
+	/** @var \Throwable|null Thrown by the order's save_meta_data(), if set. */
+	public $save_meta_throws = null;
 
 	/** @var int Quantity on the line of the order built by create_retry_order(). */
 	public $quantity = 1;
@@ -160,9 +164,9 @@ class RetryQueueTest extends KunakiTestCase {
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 		Functions\expect( 'update_option' )->zeroOrMoreTimes();
 
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '2' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '1' );
 		$order->shouldReceive( 'update_meta_data' )
-			->with( '_kunaki_fulfillment_attempts', 3 )->once();
+			->with( '_kunaki_fulfillment_attempts', 2 )->once();
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
 		// A retryable failure clears any held state: the order is retrying.
 		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
@@ -391,6 +395,43 @@ class RetryQueueTest extends KunakiTestCase {
 	}
 
 	/**
+	 * The same on an order Kunaki declined: the reason is recorded before the
+	 * declined order's details would be cleared, so they stay. The order is
+	 * still listed as declined, with the reason as its message, and a Retry
+	 * once the ID is back submits a new Kunaki order as usual.
+	 */
+	public function test_retry_on_a_declined_order_with_no_kunaki_product_left_keeps_it_declined() {
+		$order = $this->create_retry_order( array(
+			'_kunaki_order_status' => 'DECLINED',
+			'_kunaki_order_id'     => 'KUNOLD',
+			'_kunaki_submitted'    => 'yes',
+			'_kunaki_tracking_id'  => '1Z999',
+		), true );
+		Functions\when( 'get_post_meta' )->justReturn( '' );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$result = $this->fulfillment->prepare_for_retry( 100 );
+
+		$this->assertSame( 'no_kunaki_products', $result->get_error_code() );
+		$this->assertSame( array(), $this->requests );
+		$this->assertSame( 'KUNOLD', $this->meta['_kunaki_order_id'] );
+		$this->assertSame( 'DECLINED', $this->meta['_kunaki_order_status'] );
+		$this->assertSame( 'yes', $this->meta['_kunaki_submitted'] );
+		$this->assertSame( '1Z999', $this->meta['_kunaki_tracking_id'] );
+		$this->assertSame( 'declined', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+		$this->assertSame( $result->get_error_message(), Kunaki_Order_Fulfillment::get_failure_message( $order ) );
+
+		// The Kunaki Product ID is added back to the product.
+		Functions\when( 'get_post_meta' )->justReturn( 'PXZZ111111' );
+
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+		$this->assertSame( 'KUN777', $this->saved['_kunaki_order_id'] );
+		$this->assertArrayNotHasKey( '_kunaki_order_status', $this->saved );
+		$this->assertNull( Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+		$this->assertStringContainsString( 'KUNOLD', implode( ' ', $this->notes ) );
+	}
+
+	/**
 	 * Not Retry: a held order put back to Processing is sent by the queued
 	 * submission. A retryable failure there makes it "retrying" too, and the
 	 * retry cron holds it again once its attempts are used up, without sending.
@@ -411,21 +452,126 @@ class RetryQueueTest extends KunakiTestCase {
 		$this->assertSame( 2, $this->saved['_kunaki_fulfillment_attempts'] );
 	}
 
-	public function test_retryable_failure_at_max_attempts_is_held_again_by_the_cron() {
+	/**
+	 * The failure that uses up the last attempt holds the order there and
+	 * then. It used to show "Retrying automatically" until the next cron run,
+	 * up to a whole sync interval, with the alert waiting as long.
+	 */
+	public function test_retryable_failure_at_max_attempts_holds_the_order_at_once() {
 		$order = $this->create_retry_order( array(
 			'_kunaki_fulfillment_exhausted'  => 'yes',
 			'_kunaki_fulfillment_last_error' => 'Retries exhausted: Kunaki was unreachable.',
 			'_kunaki_fulfillment_attempts'   => 3,
 		), true );
 		$this->kunaki_answers( new WP_Error( 'http_request_failed', 'Connection timed out' ) );
-		$this->fulfillment->run_queued_submission( 100 );
-		$this->assertSame( 'retrying', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->once()->with( 100, 'retries_exhausted', 'Connection timed out' );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never()->with( 100, 'permanent_failure', Mockery::any() );
 
+		$this->fulfillment->run_queued_submission( 100 );
+
+		$this->assertSame( 'exhausted', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+		$this->assertSame( 'Connection timed out', $this->saved['_kunaki_fulfillment_last_error'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_error', $this->saved );
+		$this->assertSame( 4, $this->saved['_kunaki_fulfillment_attempts'] );
+
+		// The cron finds nothing to send, and nothing to alert again.
 		Functions\when( 'wc_get_orders' )->justReturn( array( $order ) );
 		$this->fulfillment->retry_failed_orders();
 
 		$this->assertSame( 'exhausted', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
 		$this->assertSame( 1, substr_count( implode( ',', $this->events ), 'send' ), 'Only the queued submission asked Kunaki.' );
+	}
+
+	public function test_last_automatic_retry_failing_holds_the_order_at_once() {
+		$order = $this->create_retry_order( array(
+			'_kunaki_fulfillment_error'    => 'Connection timed out',
+			'_kunaki_fulfillment_attempts' => 2,
+		), true );
+		$this->kunaki_answers( new WP_Error( 'http_request_failed', 'Connection refused' ) );
+		Functions\when( 'wc_get_orders' )->justReturn( array( $order ) );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->once()->with( 100, 'retries_exhausted', 'Connection refused' );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never()->with( 100, 'permanent_failure', Mockery::any() );
+
+		$this->fulfillment->retry_failed_orders();
+
+		$this->assertSame( 'exhausted', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+		$this->assertSame( 3, $this->saved['_kunaki_fulfillment_attempts'] );
+		$this->assertSame( 'Connection refused', $this->saved['_kunaki_fulfillment_last_error'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_error', $this->saved );
+		$this->assertStringContainsString( 'all 3 automatic retries exhausted', implode( ' ', $this->notes ) );
+
+		// Next run: not sent again, not alerted again.
+		$this->fulfillment->retry_failed_orders();
+		$this->assertSame( 1, substr_count( implode( ',', $this->events ), 'send' ) );
+	}
+
+	public function test_failure_before_the_last_attempt_keeps_retrying() {
+		$order = $this->create_retry_order( array(
+			'_kunaki_fulfillment_error'    => 'Connection timed out',
+			'_kunaki_fulfillment_attempts' => 1,
+		), true );
+		$this->kunaki_answers( new WP_Error( 'http_request_failed', 'Connection refused' ) );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->run_queued_submission( 100 );
+
+		$this->assertSame( 'retrying', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+		$this->assertSame( 2, $this->saved['_kunaki_fulfillment_attempts'] );
+	}
+
+	public function test_max_attempts_setting_of_one_holds_the_order_on_its_first_failure() {
+		$order = $this->create_retry_order( array(), true );
+		Functions\when( 'get_option' )->alias( function ( $key ) {
+			return 'kunaki_wc_max_retries' === $key ? '1' : 'no';
+		} );
+		$this->kunaki_answers( new WP_Error( 'http_request_failed', 'Connection refused' ) );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->once()->with( 100, 'retries_exhausted', 'Connection refused' );
+
+		$this->fulfillment->run_queued_submission( 100 );
+
+		$this->assertSame( 'exhausted', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+		$this->assertStringContainsString( 'all 1 automatic retries exhausted', implode( ' ', $this->notes ) );
+	}
+
+	/**
+	 * A failure that doesn't use an attempt (the password can't be read, the
+	 * circuit is open) waits for that to clear, even on the last attempt.
+	 */
+	public function test_failure_that_uses_no_attempt_never_holds_the_order() {
+		$order = $this->create_retry_order( array(
+			'_kunaki_fulfillment_error'    => 'Connection timed out',
+			'_kunaki_fulfillment_attempts' => 3,
+		), true );
+		Functions\when( 'get_option' )->alias( function ( $key ) {
+			return 'kunaki_wc_decrypt_failed' === $key ? 'yes' : 'no';
+		} );
+		Functions\expect( 'wp_remote_post' )->never();
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->run_queued_submission( 100 );
+
+		$this->assertSame( 'retrying', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+		$this->assertSame( 3, $this->saved['_kunaki_fulfillment_attempts'] );
+	}
+
+	public function test_no_alert_or_exhausted_note_when_the_held_state_could_not_be_saved() {
+		$order = $this->create_retry_order( array(
+			'_kunaki_fulfillment_error'    => 'Connection timed out',
+			'_kunaki_fulfillment_attempts' => 2,
+		), true );
+		$this->save_meta_throws = new \RuntimeException( 'Deadlock found' );
+		$this->kunaki_answers( new WP_Error( 'http_request_failed', 'Connection refused' ) );
+		// The durable marker brings the order back as retrying, and the cron
+		// sends it again, so it isn't out of retries yet. It alerts and notes
+		// that once a later failure holds it.
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->run_queued_submission( 100 );
+
+		$this->assertSame( 0, $this->saves );
+		$notes = implode( "\n", $this->notes );
+		$this->assertStringContainsString( 'Kunaki fulfillment failed: Connection refused', $notes );
+		$this->assertStringNotContainsString( 'automatic retries exhausted', $notes );
 	}
 
 	public function test_record_failure_save_throws_still_releases_lock() {
@@ -801,6 +947,25 @@ class RetryQueueTest extends KunakiTestCase {
 		);
 	}
 
+	/**
+	 * Kunaki ships to Australia, but this store doesn't. The message mustn't
+	 * say Kunaki doesn't ship there.
+	 */
+	public function test_retry_to_a_country_the_store_took_off_asks_kunaki_nothing() {
+		$this->create_retry_order( self::HELD_WITHOUT_SHIPPING, false, 'AU' );
+		$this->shipping_response = self::TWO_SHIPPING_OPTIONS;
+		Filters\expectApplied( 'kunaki_wc_supported_countries' )->andReturnUsing( function ( $countries ) {
+			return array_values( array_diff( $countries, array( 'AU' ) ) );
+		} );
+
+		$result = $this->fulfillment->prepare_for_retry( 100 );
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'kunaki_no_shipping_options', $result->get_error_code() );
+		$this->assertSame( "Discs can't be shipped to this order's country, so it can't be sent to Kunaki.", $result->get_error_message() );
+		$this->assertSame( array(), $this->requests );
+	}
+
 	public function test_failed_lookup_on_a_declined_order_leaves_the_old_kunaki_order_in_place() {
 		// Sent once with a chosen option, then declined by Kunaki.
 		$this->create_retry_order( array(
@@ -1029,6 +1194,9 @@ class RetryQueueTest extends KunakiTestCase {
 			$test->events[] = 'save';
 		} );
 		$order->shouldReceive( 'save_meta_data' )->andReturnUsing( function () use ( $test ) {
+			if ( $test->save_meta_throws ) {
+				throw $test->save_meta_throws;
+			}
 			$test->saves++;
 			$test->saved    = $test->meta;
 			$test->events[] = 'save';

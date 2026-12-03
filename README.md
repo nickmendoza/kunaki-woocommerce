@@ -107,6 +107,16 @@ Kunaki only ships to the 45 [countries on its list](https://kunaki.com/XMLServic
 
 "Yugoslavia" is on Kunaki's list, but Serbia and Montenegro are treated as unsupported, because it's unknown whether Kunaki delivers there under that name.
 
+To ship discs to fewer countries than Kunaki does, take codes off the list with the `kunaki_wc_supported_countries` filter, which gets the ISO codes of the countries on Kunaki's list:
+
+```php
+add_filter( 'kunaki_wc_supported_countries', function ( $countries ) {
+	return array_diff( $countries, array( 'AU', 'NZ' ) );
+} );
+```
+
+Customers there then get the same message. Adding a country only helps once Kunaki ships to it, because Kunaki returns no shipping options for a country it doesn't serve.
+
 If your store only sells discs, you can also limit **WooCommerce > Settings > General > Shipping location(s)** to these countries, so customers can't choose another shipping address at all. Prefer this to limiting selling locations, which also limits billing addresses and would stop someone abroad sending discs to a supported country.
 
 ## Architecture Overview
@@ -176,7 +186,7 @@ Order submission is protected by four layers:
 1. **Meta check** -- `_kunaki_submitted = yes` in order meta skips immediately.
 2. **Fallback marker check** -- If a previous submission succeeded at Kunaki but `$order->save()` failed catastrophically, a durable marker in `wp_options` preserves the Kunaki Order ID. On the next trigger, the marker is detected, meta is restored, and the order is not resubmitted.
 3. **Atomic lock** -- `INSERT IGNORE` ensures only one concurrent process proceeds.
-4. **Post-lock re-check** -- After acquiring the lock, the order is reloaded from the database to catch any submission that completed between the initial check and lock acquisition.
+4. **Post-lock re-check** -- After acquiring the lock, the order and its durable marker are read again from the database, past WooCommerce's order cache, to catch any submission another process completed between the initial check and lock acquisition.
 
 ### Failure Recovery
 
@@ -187,9 +197,13 @@ If the Kunaki API accepts an order but `$order->save()` throws, the plugin attem
 When the Kunaki API returns an error or the HTTP request fails, the plugin records structured failure metadata on the order (error message, timestamp, attempt count) and releases the lock. A separate WP-Cron event (`kunaki_wc_retry_failed_orders`) runs on the same interval as the status sync and retries eligible orders automatically.
 
 - **Linear backoff** -- Each retry waits `attempts * 15 minutes` since the last failure before retrying.
-- **Configurable limit** -- After the configured max attempts (default: 3), the order is marked exhausted and an order note alerts the admin.
+- **Configurable limit** -- The failure that uses up the configured max attempts (default: 3) marks the order exhausted there and then, with an order note and, if alerts are on, an alert. A failure that doesn't use an attempt (an open circuit, an unreadable password) never does.
 - **Permanent failure detection** -- Errors that will never self-resolve (e.g., missing Kunaki shipping method on the order) are immediately marked as exhausted without consuming retry attempts.
 - **Shipping chosen at Retry** -- An order with no Kunaki shipping choice (placed while the plugin was inactive, or created by hand) is never sent automatically, and its message says that Retry will use the cheapest option Kunaki offers for its address. Clicking Retry looks the options up, sends the order with the cheapest, and records the option, its delivery time and its price in an order note. If the lookup fails, nothing is sent, the reason is shown next to the button, and the order stays listed. An order that failed this way under an earlier version shows the new message on the first click and is sent on the second. Nothing automatic ever chooses shipping.
+- **Decided on the order as it is now** -- The retry cron loads its batch once, so before acting on each order it reads that order again from the database. An order that a Retry has sent since, that another process is sending at that moment, or that is no longer in "processing" is left alone.
+- **Retry while the order is being sent** -- If a send of the order started in the last 5 minutes (a second click, or the retry cron) and hasn't recorded a result yet, Retry changes and sends nothing, and says so.
+- **Interrupted Retry** -- Until a Retry records its result, the order is held under "Action needed" with a message saying when the Retry was started. If the request dies while it waits for Kunaki (a worker the host kills, a fatal error, a restart), the order stays listed and isn't sent again automatically, because Kunaki may already have it. The message says to check your Kunaki account before retrying. A Retry that fails in a way that can be retried goes back to automatic retries with a fresh budget.
+- **No Kunaki Product ID left** -- Retry on an order where no item has a Kunaki Product ID any more (the product was deleted or its ID removed) sends nothing and holds the order with that reason.
 - **Credential validation** -- If the stored password cannot be decrypted (e.g., after salt rotation), submission, retry, and status sync all bail early without making API calls or burning retry budgets. The waiting orders are sent once the password is saved again. With alerts on, you get one alert when this starts (see [Alerts](#alerts)).
 - **Durable failure markers** -- If failure metadata fails to persist (e.g., database instability), a `_kunaki_failed_{order_id}` marker is written to `wp_options`. The retry cron recovers these orphaned markers at the start of each run. A marker for a permanent failure is restored as permanent, with what its message promises about Retry intact, so an order that is waiting for a person is not retried.
 - **Idempotent** -- Retries go through the same `handle_order_processing` path with its full locking and deduplication guarantees.
@@ -247,7 +261,7 @@ Failed orders and outages show up in WordPress admin, but nobody sees them there
 
 Each order alert names the order, says what went wrong, and links to it. Alerts are sent in the background through Action Scheduler, so checkout never waits on email or Slack. If an alert can't be queued, it's sent straight away instead of being lost.
 
-An unstable API doesn't flood you. There is one outage alert per outage, however often the circuit trips and re-trips. The recovery alert waits 15 minutes and is only sent if the API is still up then. If an outage lasts more than a day, you get a reminder. If an outage alert can't be delivered, it's sent again at the next failed check. That includes an alert that fails before it is sent, because another plugin's code throws while the message is put together. If an order or password alert can't be delivered, it's sent again an hour later, up to three times. An alert that is still queued when someone deals with the problem isn't sent: the order was retried, cancelled or refunded, or the password was saved again.
+An unstable API doesn't flood you. There is one outage alert per outage, however often the circuit trips and re-trips. The recovery alert waits 15 minutes and is only sent if the API is still up then. If an outage lasts more than a day, you get a reminder. If an outage alert can't be delivered, it's sent again at the next failed check. That includes an alert that fails before it is sent, because another plugin's code throws while the message is put together. If an order or password alert can't be delivered, it's sent again an hour later, up to three times. An alert that is still queued when someone deals with the problem isn't sent: the order was retried, cancelled or refunded, or the password was saved again. An order alert that falls due while the order is being sent waits until the send is over, then goes out only if the order still needs you and no newer failure has raised its own alert.
 
 For other integrations, the plugin fires public actions after each change is saved: `kunaki_wc_order_needs_attention( $order_id, $reason, $message )`, where `$reason` is `retries_exhausted`, `permanent_failure` or `declined`, plus `kunaki_wc_circuit_breaker_opened`, `kunaki_wc_circuit_breaker_closed`, `kunaki_wc_password_decrypt_failed` and `kunaki_wc_catch_up_orders_held( $count )`. The last fires at the end of a retry cron run when orders have been held that it hasn't reported yet, with that number as `$count`; an order held that way doesn't fire `kunaki_wc_order_needs_attention`. An exception thrown by a listener is caught and logged, so it can't interrupt fulfillment.
 
@@ -279,17 +293,17 @@ The test suite runs entirely outside WordPress. No WordPress installation, no da
 
 This isolation strategy means tests execute in seconds, run in CI without infrastructure, and validate plugin logic without conflating it with WordPress behavior.
 
-738 unit tests cover:
+749 unit tests cover:
 
 | Area | What's Validated |
 |------|-----------------|
-| API Client | XML request construction, response parsing, HTTP error handling, HTML-wrapped response extraction, credential injection |
+| API Client | XML request construction, response parsing, HTTP error handling, HTML-wrapped response extraction, credential injection, the supported-country list and its filter |
 | Order Fulfillment | Duplicate submission prevention across all four layers, atomic lock acquisition and release, a re-check after the lock that reads the order and its durable marker past WooCommerce's cache, a retry cron that decides on each order as it is now rather than as its batch loaded it (still processing, and not being sent by another process at that moment), meta storage, mixed cart detection, fallback marker recovery, failure meta recording and cleanup, auto-retry with backoff, exhaustion handling, orphaned failure recovery (a permanent failure stays permanent), retry logic, the three outcomes for an order paid while the plugin was inactive, holding an order that was already waiting when the plugin went inactive for a day or more, leaving refunded discs out of what is sent, and taking an order with nothing left to send off the failure lists |
 | Order Status Sync | SHIPPED/DECLINED/PENDING transitions, tracking info extraction, auto-completion logic for pure-Kunaki vs. mixed orders, save-before-notify ordering |
 | Shipping Method | Rate calculation, Kunaki product filtering, transient cache hit/miss, state/province handling for US/CA vs. international, country name resolution |
 | Product Meta | 10-character alphanumeric validation, capability checks, admin column rendering, safe handling of absent POST fields |
 | Logger | Debug gating based on settings, log level routing, structured JSON context, invalid UTF-8 fallback |
-| Retry Queue | AJAX handler permission and input validation, `prepare_for_retry` guard clauses, admin page hook registration, choosing the cheapest Kunaki shipping at Retry for an order that has none, leaving the order untouched when that lookup fails, Retry on an order whose discs were all refunded or whose products have no Kunaki ID, an order held with a message while its Retry is under way, so one that is interrupted stays listed, and a Retry that writes and sends nothing while another send of the order holds its lock |
+| Retry Queue | AJAX handler permission and input validation, `prepare_for_retry` guard clauses, admin page hook registration, choosing the cheapest Kunaki shipping at Retry for an order that has none, leaving the order untouched when that lookup fails, Retry on an order whose discs were all refunded or whose products have no Kunaki ID, an order held with a message while its Retry is under way, so one that is interrupted stays listed, a Retry that writes and sends nothing while another send of the order holds its lock, Retry on a declined order whose products have no Kunaki ID left, and holding an order on the failure that uses its last attempt (not on one that uses no attempt, and with no alert or exhausted note until that is saved) |
 | Catch-Up Scan | Recording the inactive window, the paid-date query with its 30-day cap and its five minutes either side, the second pass after reactivation, the 24-hour rule measured when the scan runs, holding orders with no Kunaki shipping choice, every reason an order is left alone, an order WooCommerce can't load, batching, the lock, a window that changes mid-scan, the admin notice, one report per cron run for the orders it holds (also when the run that held them never got to report), that the activation and deactivation hooks record the window, recording it when WordPress's older update screen switches the plugin off and on without either hook, and that a short break after a long one leaves the long one on record |
 | Alerts | Master and channel switches, background queueing, one alert per outage however the API flaps, delayed recovery alert, resending an order or password alert that wasn't delivered, treating an alert that throws while it is built as not delivered, dropping an alert for an order that was cancelled or refunded, putting off an order alert while the order is being sent and checking it again once the send is over (not sent if a newer failure since raised its own alert), the unreadable-password alert, one alert for all the orders a catch-up scan holds, the message for each order case, error text capping, admin email fallback, Slack URL allowlist, and that each event only fires after its change is saved |
 | Circuit Breaker | State transitions (closed/open/half_open), threshold and cooldown configuration, error classification (infrastructure vs. business logic), probe recovery, admin state reporting |

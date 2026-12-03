@@ -165,13 +165,27 @@ class Kunaki_API_Client {
 	}
 
 	/**
-	 * Whether Kunaki ships to a country.
+	 * Whether discs can be shipped to a country.
 	 *
 	 * @param string $country_code ISO country code.
 	 * @return bool
 	 */
 	public static function is_supported_country( $country_code ) {
-		return in_array( $country_code, self::SUPPORTED_COUNTRIES, true );
+		/**
+		 * Filters the countries discs can be shipped to.
+		 *
+		 * For a store that doesn't ship discs everywhere Kunaki does: take a
+		 * country off and its customers are told discs can't be shipped there.
+		 * A country added here is only useful once Kunaki ships to it, since
+		 * Kunaki returns no shipping options for a country it doesn't serve.
+		 *
+		 * @param string[] $countries ISO country codes. Defaults to the ones on Kunaki's list.
+		 */
+		$countries = apply_filters( 'kunaki_wc_supported_countries', self::SUPPORTED_COUNTRIES );
+		if ( ! is_array( $countries ) ) {
+			$countries = self::SUPPORTED_COUNTRIES;
+		}
+		return in_array( $country_code, $countries, true );
 	}
 
 	/**
