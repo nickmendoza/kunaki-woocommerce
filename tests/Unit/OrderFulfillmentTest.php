@@ -1695,9 +1695,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			->andReturn( new WP_Error( 'timeout', 'Connection timed out' ) );
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '2' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '1' );
 		$order->shouldReceive( 'update_meta_data' )
-			->with( '_kunaki_fulfillment_attempts', 3 )->once();
+			->with( '_kunaki_fulfillment_attempts', 2 )->once();
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
 		// A retryable failure clears any held state: the order is retrying.
 		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();

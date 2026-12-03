@@ -158,6 +158,20 @@ case 'alerts':
  do_action('kunaki_wc_retry_failed_orders'); $run_alerts();
  t('next retry run does not alert again', 1===count(array_filter($GLOBALS['mails'],fn($m)=>false!==strpos($m['subject'],'#'.wc_get_order($id)->get_order_number()))), $subjects());
 
+ // The last automatic attempt fails: the order is held there and then, with its alert, instead of showing
+ // "Retrying automatically" until the next retry run. Other processing orders are cancelled so only this one is sent.
+ // A long break left on record by an earlier scenario would hold the order as one that waited through it, so it is
+ // set aside while this runs.
+ $gap=get_option(Kunaki_Catch_Up::LAST_GAP_OPTION); delete_option(Kunaki_Catch_Up::LAST_GAP_OPTION);
+ $reset(); foreach(wc_get_orders(['status'=>['processing'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ $id=mk($ids['disc'],0,'processing'); foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $a) ActionScheduler::store()->cancel_action($a);
+ $o=wc_get_order($id); $o->update_meta_data('_kunaki_fulfillment_error','Connection timed out'); $o->update_meta_data('_kunaki_fulfillment_attempts',2); $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c',time()-DAY_IN_SECONDS)); $o->save();
+ update_option('mock_kunaki_mode','down'); do_action('kunaki_wc_retry_failed_orders'); update_option('mock_kunaki_mode','ok'); delete_option('kunaki_wc_circuit_breaker');
+ $o=Kunaki_Order_Fulfillment::read_order_from_db($id); $state=Kunaki_Order_Fulfillment::get_failure_state($o); $run_alerts();
+ $mine=array_values(array_filter($GLOBALS['mails'],fn($m)=>false!==strpos($m['subject'],'#'.$o->get_order_number())));
+ t('last automatic attempt failing holds the order at once, with one alert', 'exhausted'===$state && 3===(int)$o->get_meta('_kunaki_fulfillment_attempts') && ''===(string)$o->get_meta('_kunaki_fulfillment_error') && 1===count($mine) && false!==strpos($mine[0]['message'],'mock outage') && false!==strpos($mine[0]['message'],'3 attempts'), [$state,$o->get_meta('_kunaki_fulfillment_attempts'),$o->get_meta('_kunaki_fulfillment_last_error'),$subjects()]);
+ if(false!==$gap) update_option(Kunaki_Catch_Up::LAST_GAP_OPTION,$gap,false);
+
  // Declined by Kunaki, found by status sync.
  $reset(); foreach(wc_get_orders(['status'=>['processing'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
  $id=mk($ids['disc'],0,'processing'); foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $a) ActionScheduler::store()->cancel_action($a);
