@@ -391,6 +391,43 @@ class RetryQueueTest extends KunakiTestCase {
 	}
 
 	/**
+	 * The same on an order Kunaki declined: the reason is recorded before the
+	 * declined order's details would be cleared, so they stay. The order is
+	 * still listed as declined, with the reason as its message, and a Retry
+	 * once the ID is back submits a new Kunaki order as usual.
+	 */
+	public function test_retry_on_a_declined_order_with_no_kunaki_product_left_keeps_it_declined() {
+		$order = $this->create_retry_order( array(
+			'_kunaki_order_status' => 'DECLINED',
+			'_kunaki_order_id'     => 'KUNOLD',
+			'_kunaki_submitted'    => 'yes',
+			'_kunaki_tracking_id'  => '1Z999',
+		), true );
+		Functions\when( 'get_post_meta' )->justReturn( '' );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$result = $this->fulfillment->prepare_for_retry( 100 );
+
+		$this->assertSame( 'no_kunaki_products', $result->get_error_code() );
+		$this->assertSame( array(), $this->requests );
+		$this->assertSame( 'KUNOLD', $this->meta['_kunaki_order_id'] );
+		$this->assertSame( 'DECLINED', $this->meta['_kunaki_order_status'] );
+		$this->assertSame( 'yes', $this->meta['_kunaki_submitted'] );
+		$this->assertSame( '1Z999', $this->meta['_kunaki_tracking_id'] );
+		$this->assertSame( 'declined', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+		$this->assertSame( $result->get_error_message(), Kunaki_Order_Fulfillment::get_failure_message( $order ) );
+
+		// The Kunaki Product ID is added back to the product.
+		Functions\when( 'get_post_meta' )->justReturn( 'PXZZ111111' );
+
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+		$this->assertSame( 'KUN777', $this->saved['_kunaki_order_id'] );
+		$this->assertArrayNotHasKey( '_kunaki_order_status', $this->saved );
+		$this->assertNull( Kunaki_Order_Fulfillment::get_failure_state( $order ) );
+		$this->assertStringContainsString( 'KUNOLD', implode( ' ', $this->notes ) );
+	}
+
+	/**
 	 * Not Retry: a held order put back to Processing is sent by the queued
 	 * submission. A retryable failure there makes it "retrying" too, and the
 	 * retry cron holds it again once its attempts are used up, without sending.
