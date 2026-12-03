@@ -2,6 +2,7 @@
 
 namespace Kunaki\Tests\Unit;
 
+use Brain\Monkey\Filters;
 use Brain\Monkey\Functions;
 use Mockery;
 use Kunaki_API_Client;
@@ -535,6 +536,37 @@ class APIClientTest extends KunakiTestCase {
 		foreach ( array( 'BR', 'IN', 'ZA', 'RS', 'ME', 'PR', '', 'us' ) as $code ) {
 			$this->assertFalse( Kunaki_API_Client::is_supported_country( $code ), $code );
 		}
+	}
+
+	public function test_supported_countries_filter_gets_kunaki_list_and_can_remove_a_country() {
+		Filters\expectApplied( 'kunaki_wc_supported_countries' )
+			->with( Kunaki_API_Client::SUPPORTED_COUNTRIES )
+			->andReturnUsing( function ( $countries ) {
+				return array_values( array_diff( $countries, array( 'CA' ) ) );
+			} );
+
+		$this->assertFalse( Kunaki_API_Client::is_supported_country( 'CA' ) );
+		$this->assertTrue( Kunaki_API_Client::is_supported_country( 'US' ) );
+	}
+
+	public function test_supported_countries_filter_can_add_a_country() {
+		Filters\expectApplied( 'kunaki_wc_supported_countries' )->andReturnUsing( function ( $countries ) {
+			$countries[] = 'BR';
+			return $countries;
+		} );
+
+		$this->assertTrue( Kunaki_API_Client::is_supported_country( 'BR' ) );
+	}
+
+	/**
+	 * A filter that returns something other than a list of codes would
+	 * otherwise make every country unsupported, or throw.
+	 */
+	public function test_supported_countries_filter_returning_no_list_keeps_kunaki_list() {
+		Filters\expectApplied( 'kunaki_wc_supported_countries' )->andReturn( null );
+
+		$this->assertTrue( Kunaki_API_Client::is_supported_country( 'US' ) );
+		$this->assertFalse( Kunaki_API_Client::is_supported_country( 'BR' ) );
 	}
 
 	public function test_get_country_name_strips_code_from_fallback_list() {

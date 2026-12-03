@@ -80,6 +80,12 @@ function add_filter( string $tag, $callback, int $priority = 10, int $accepted_a
 function remove_filter( string $tag, $callback, int $priority = 10 ): bool { return true; }
 /** @param mixed ...$args */
 function do_action( string $tag, ...$args ): void {}
+/**
+ * @param mixed $value
+ * @param mixed ...$args
+ * @return mixed
+ */
+function apply_filters( string $tag, $value, ...$args ) { return $value; }
 /** @param string|string[] $to */
 function wp_mail( $to, string $subject, string $message, $headers = '', array $attachments = [] ): bool { return true; }
 function get_bloginfo( string $field = '', string $filter = 'raw' ): string { return ''; }
