@@ -33,6 +33,8 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		Functions\when( 'clean_post_cache' )->alias( function ( $id ) use ( $test ) {
 			$test->cleaned_posts[] = $id;
 		} );
+		// Retry's hold message carries the time it was started.
+		Functions\when( 'wp_date' )->justReturn( '2026-12-01 14:02' );
 
 		Functions\when( 'wc_get_logger' )->justReturn(
 			Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing()
@@ -94,6 +96,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_error', 'Unexpected' )->once();
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 		$order->shouldReceive( 'add_order_note' )->once();
 
@@ -309,6 +314,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_error', Mockery::type( 'string' ) )->once();
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_failed_at', Mockery::type( 'string' ) )->once();
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_attempts', 1 )->once();
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 		$order->shouldReceive( 'add_order_note' )
 			->once()->with( Mockery::pattern( '/Connection timed out/' ), false );
@@ -331,6 +339,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_error', Mockery::type( 'string' ) )->once();
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_failed_at', Mockery::type( 'string' ) )->once();
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_attempts', 1 )->once();
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 		$order->shouldReceive( 'add_order_note' )
 			->once()->with( Mockery::pattern( '/no Order ID/' ), false );
@@ -387,6 +398,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'update_meta_data' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_ERROR, Mockery::pattern( '/deactivated.*within a day.*click Retry/' ) )->once();
 		// Not Kunaki's fault, so it must not use up a retry attempt.
 		$order->shouldNotReceive( 'update_meta_data' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_ATTEMPTS, Mockery::any() );
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 		$order->shouldReceive( 'add_order_note' )->once();
 
@@ -1685,6 +1699,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'update_meta_data' )
 			->with( '_kunaki_fulfillment_attempts', 3 )->once();
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 		$order->shouldReceive( 'add_order_note' )->once();
 
@@ -1739,6 +1756,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'get_shipping_city' )->andReturn( 'Beverly Hills' );
 		$order->shouldReceive( 'get_shipping_postcode' )->andReturn( '90210' );
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once()->andThrow( new \RuntimeException( 'DB down' ) );
 		$order->shouldReceive( 'add_order_note' )->once();
 
@@ -1792,6 +1812,10 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			->with( '_kunaki_fulfillment_failed_at', Mockery::type( 'string' ) )->once();
 		$order->shouldReceive( 'update_meta_data' )
 			->with( '_kunaki_fulfillment_attempts', 1 )->once();
+		// Restored as retrying, so a hold left by the failed save is cleared:
+		// a Retry's "started, no result" hold, for one.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 
 		$marker = (object) array(
@@ -1993,6 +2017,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		$order->shouldReceive( 'delete_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
 		$order->shouldReceive( 'save_meta_data' )->once()
 			->andThrow( new \RuntimeException( 'DB down' ) );
 
@@ -2027,6 +2052,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once()->andThrow( new \RuntimeException( 'DB down' ) );
 		$order->shouldReceive( 'add_order_note' )->zeroOrMoreTimes();
 
@@ -2305,6 +2333,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			->with( '_kunaki_fulfillment_failed_at', Mockery::type( 'string' ) )->once();
 		$order->shouldNotReceive( 'update_meta_data' )
 			->with( '_kunaki_fulfillment_attempts', Mockery::any() );
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 		$order->shouldReceive( 'add_order_note' )->once();
 
@@ -2323,6 +2354,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 		// add_order_note throws — should be caught, not propagated.
 		$order->shouldReceive( 'add_order_note' )->once()
@@ -2428,6 +2462,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			->with( '_kunaki_fulfillment_failed_at', Mockery::type( 'string' ) )->once();
 		$order->shouldNotReceive( 'update_meta_data' )
 			->with( '_kunaki_fulfillment_attempts', Mockery::any() );
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 		$order->shouldReceive( 'add_order_note' )->once();
 
@@ -2579,13 +2616,15 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_prepare_for_retry_save_throws_returns_wp_error() {
-		$order = $this->create_order_mock();
+		$order = $this->create_submittable_order();
+		Functions\when( 'get_post_meta' )->justReturn( 'PXZZ111111' );
+		$this->mock_wpdb_lock( true );
 		$order->shouldReceive( 'get_status' )->andReturn( 'processing' );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_order_status' )->andReturn( '' );
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_needs_shipping' )->andReturn( '' );
-		$order->shouldReceive( 'get_items' )->andReturn( array() );
-		$order->shouldReceive( 'delete_meta_data' )->times( 3 );
+		// The hold: three keys set, two deleted, then the save that throws.
+		$order->shouldReceive( 'update_meta_data' )->times( 3 );
+		$order->shouldReceive( 'delete_meta_data' )->times( 2 );
 		$order->shouldReceive( 'save' )->andThrow( new \Exception( 'DB error' ) );
 
 		Functions\expect( 'wc_get_order' )->with( 100 )->andReturn( $order );
@@ -2642,6 +2681,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldNotReceive( 'update_meta_data' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_ATTEMPTS, Mockery::any() );
 		$order->shouldNotReceive( 'update_meta_data' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_EXHAUSTED, Mockery::any() );
 		$order->shouldNotReceive( 'update_meta_data' )->with( Kunaki_Order_Fulfillment::META_NEEDS_SHIPPING, Mockery::any() );
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 		$order->shouldReceive( 'add_order_note' )->once();
 
@@ -2806,6 +2848,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		// A retryable failure clears any held state: the order is retrying.
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once()->andThrow( new \RuntimeException( 'DB down' ) );
 		$order->shouldReceive( 'add_order_note' )->zeroOrMoreTimes();
 		$rows = $this->mock_wpdb_with_rows();

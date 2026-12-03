@@ -32,6 +32,9 @@ class Kunaki_Order_Fulfillment {
 	const SUBMIT_ACTION = 'kunaki_wc_submit_order';
 	const ACTION_GROUP  = 'kunaki-woocommerce';
 
+	/** How long an order's submission lock lasts. A send killed while holding it blocks others this long. */
+	const LOCK_TTL = 5 * MINUTE_IN_SECONDS;
+
 	public function init() {
 		add_action( 'woocommerce_order_status_processing', array( $this, 'queue_order_submission' ), 10, 1 );
 		add_action( self::SUBMIT_ACTION, array( $this, 'run_queued_submission' ), 10, 1 );
@@ -228,7 +231,7 @@ class Kunaki_Order_Fulfillment {
 		// Acquire an atomic lock to prevent concurrent submissions.
 		// Uses a single row in wp_options with the expiry timestamp as the value.
 		$lock_option = '_kunaki_lock_' . $order_id;
-		$lock_expiry = time() + 5 * MINUTE_IN_SECONDS;
+		$lock_expiry = time() + self::LOCK_TTL;
 
 		// Atomically delete any expired lock (no SELECT-then-DELETE race).
 		$wpdb->query( $wpdb->prepare(
@@ -463,7 +466,7 @@ class Kunaki_Order_Fulfillment {
 	 * @param int $order_id WooCommerce order ID.
 	 * @return WC_Order|false
 	 */
-	private static function read_order_from_db( $order_id ) {
+	public static function read_order_from_db( $order_id ) {
 		WC_Cache_Helper::invalidate_cache_group( 'orders' );
 		clean_post_cache( $order_id );
 		return wc_get_order( $order_id );
@@ -478,7 +481,7 @@ class Kunaki_Order_Fulfillment {
 	 * @param int $order_id WooCommerce order ID.
 	 * @return bool
 	 */
-	private static function submission_in_progress( $order_id ) {
+	public static function submission_in_progress( $order_id ) {
 		global $wpdb;
 		$expiry = $wpdb->get_var( $wpdb->prepare(
 			"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
@@ -512,7 +515,11 @@ class Kunaki_Order_Fulfillment {
 			$order->update_meta_data( self::META_FULFILLMENT_LAST_ERROR, $error_message );
 			$order->delete_meta_data( self::META_FULFILLMENT_ERROR );
 		} else {
+			// Retrying automatically, whatever the order was before: a held
+			// order whose Retry failed again, for one.
 			$order->update_meta_data( self::META_FULFILLMENT_ERROR, $error_message );
+			$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
+			$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
 		}
 		$saved = true;
 		try {
@@ -613,6 +620,17 @@ class Kunaki_Order_Fulfillment {
 			return new \WP_Error( 'already_submitted', __( 'Order already submitted to Kunaki.', 'kunaki-woocommerce' ) );
 		}
 
+		// Another process is sending it: a second click, a Retry that was killed
+		// within the lock's 5 minutes, or the retry cron. Nothing may be written
+		// here: the hold below would overwrite the start time of the Retry that
+		// may have reached Kunaki, and a copy loaded before it could not clear it.
+		if ( self::submission_in_progress( $order_id ) ) {
+			return new \WP_Error(
+				'in_progress',
+				__( 'A send of this order to Kunaki started in the last 5 minutes and has not recorded a result yet, so nothing was sent again. Reload the page in a few minutes to see where it stands.', 'kunaki-woocommerce' )
+			);
+		}
+
 		// An order can wait days before this click, and its discs may have been
 		// refunded in that time. With none left there is nothing to send: say
 		// so, and take it off the failure lists. Before the declined order's
@@ -626,19 +644,27 @@ class Kunaki_Order_Fulfillment {
 			);
 		}
 
+		// No item has a Kunaki Product ID now: the product was deleted, or its ID
+		// removed, since the order failed. Sending would return without a result,
+		// leaving the hold below saying the Retry was interrupted. Held with the
+		// real reason instead. No alert: the admin is reading this answer.
+		if ( empty( $kunaki_products ) ) {
+			$message = __( 'None of the products on this order has a Kunaki Product ID, so there is nothing to send to Kunaki. Add the Kunaki Product ID to the product, then retry.', 'kunaki-woocommerce' );
+			$this->record_failure( $order, $message, '', true, false );
+			return new \WP_Error( 'no_kunaki_products', $message );
+		}
+
 		// An order with no Kunaki shipping choice, whose stored message has said
 		// what Retry will do: this click accepts the cheapest option. It is looked
 		// up before anything on the order changes, so a failed lookup leaves the
 		// order and its failure record exactly as they were.
 		$chosen = null;
 		if ( 'yes' === $order->get_meta( self::META_NEEDS_SHIPPING ) && '' === $this->get_shipping_description( $order, false ) ) {
-			if ( ! empty( $kunaki_products ) ) {
-				$chosen = $this->choose_cheapest_shipping( $order, $kunaki_products );
-				if ( is_wp_error( $chosen ) ) {
-					return $chosen;
-				}
-				$order->update_meta_data( self::META_CHOSEN_SHIPPING, $chosen['description'] );
+			$chosen = $this->choose_cheapest_shipping( $order, $kunaki_products );
+			if ( is_wp_error( $chosen ) ) {
+				return $chosen;
 			}
+			$order->update_meta_data( self::META_CHOSEN_SHIPPING, $chosen['description'] );
 		}
 
 		$declined_order_id = '';
@@ -662,11 +688,22 @@ class Kunaki_Order_Fulfillment {
 			}
 		}
 
-		// Reset retry budget so the order gets a fresh start and doesn't
-		// immediately get re-exhausted by the cron if this attempt fails.
-		$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
+		// Reset the retry budget, so a failure here starts a fresh run of
+		// automatic retries. Until this attempt records its result, the order
+		// is held with a message saying a Retry was started. If the request
+		// dies first (a worker the host kills, a fatal error, a restart), that
+		// is what is left: listed on the Failures page, and not sent again
+		// automatically, because Kunaki may already have received it. Every
+		// recorded result replaces this.
+		$order->update_meta_data( self::META_FULFILLMENT_EXHAUSTED, 'yes' );
+		$order->update_meta_data( self::META_FULFILLMENT_LAST_ERROR, sprintf(
+			/* translators: %s: date and time the Retry was started, in the site's timezone */
+			__( 'A Retry of this order was started at %s and has not recorded a result. If that was more than a few minutes ago, the Retry was interrupted and it is not known whether Kunaki received the order: check your Kunaki account for it before you retry, or it may be sent twice.', 'kunaki-woocommerce' ),
+			wp_date( 'Y-m-d H:i' )
+		) );
+		$order->update_meta_data( self::META_FULFILLMENT_FAILED, gmdate( 'c' ) );
+		$order->delete_meta_data( self::META_FULFILLMENT_ERROR );
 		$order->delete_meta_data( self::META_FULFILLMENT_ATTEMPTS );
-		$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
 		try {
 			$order->save();
 		} catch ( \Throwable $e ) {
@@ -769,7 +806,12 @@ class Kunaki_Order_Fulfillment {
 					$order->update_meta_data( self::META_NEEDS_SHIPPING, 'yes' );
 				}
 			} else {
+				// Restored as retrying, the way record_failure() meant to save it.
+				// Its save failed, so a hold the order had (a Retry's, for one) is
+				// still there: clear it, or the retry cron would skip the order.
 				$order->update_meta_data( self::META_FULFILLMENT_ERROR, $message );
+				$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
+				$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
 				$order->update_meta_data( self::META_FULFILLMENT_FAILED, gmdate( 'c' ) );
 				$attempts = (int) $order->get_meta( self::META_FULFILLMENT_ATTEMPTS );
 				$order->update_meta_data( self::META_FULFILLMENT_ATTEMPTS, max( $attempts, 1 ) );
@@ -850,9 +892,9 @@ class Kunaki_Order_Fulfillment {
 				continue;
 			}
 
-			// A Retry is sending it right now. Its reset (retries, the exhausted
-			// flag) is saved, but not yet the result, so the order would look
-			// like one to hold. Next run decides on what the Retry left.
+			// Another process is sending it right now (a queued submission, say),
+			// and its result isn't saved yet. A Retry's own hold already keeps
+			// the order out above. Next run decides on what the send left.
 			if ( self::submission_in_progress( $order->get_id() ) ) {
 				continue;
 			}

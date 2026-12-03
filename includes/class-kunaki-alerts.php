@@ -59,13 +59,16 @@ class Kunaki_Alerts {
 	const SEVERITY_DANGER = 'danger';
 	const SEVERITY_GOOD   = 'good';
 
+	/** @var bool True while dispatch() sends an alert in the process that raised it, not as a queued job. */
+	private $sending_now = false;
+
 	public function init() {
 		add_action( 'kunaki_wc_circuit_breaker_opened', array( $this, 'handle_circuit_opened' ), 10, 0 );
 		add_action( 'kunaki_wc_circuit_breaker_closed', array( $this, 'handle_circuit_closed' ), 10, 0 );
 		add_action( 'kunaki_wc_order_needs_attention', array( $this, 'handle_order_needs_attention' ), 10, 2 );
 		add_action( 'kunaki_wc_password_decrypt_failed', array( $this, 'handle_password_decrypt_failed' ), 10, 0 );
 		add_action( 'kunaki_wc_catch_up_orders_held', array( $this, 'handle_catch_up_orders_held' ), 10, 0 );
-		add_action( self::SEND_ACTION, array( $this, 'execute_send' ), 10, 4 );
+		add_action( self::SEND_ACTION, array( $this, 'execute_send' ), 10, 5 );
 	}
 
 	/**
@@ -192,18 +195,29 @@ class Kunaki_Alerts {
 			Kunaki_Logger::info( 'Alert could not be queued. Sending it now.', array( 'event' => $event ) );
 		}
 
-		$this->execute_send( ...$args );
+		$this->sending_now = true;
+		try {
+			$this->execute_send( ...$args );
+		} finally {
+			$this->sending_now = false;
+		}
 	}
 
 	/**
 	 * Build and send an alert. Runs as a background job.
 	 *
-	 * @param string $event    One of the EVENT_* constants.
-	 * @param int    $order_id Order ID, for order events.
-	 * @param string $reason   Reason, for order events.
-	 * @param int    $resends  How many times this alert has already been sent again.
+	 * @param string      $event           One of the EVENT_* constants.
+	 * @param int         $order_id        Order ID, for order events.
+	 * @param string      $reason          Reason, for order events.
+	 * @param int         $resends         How many times this alert has already been sent again.
+	 * @param string|null $failure_put_off For an order alert put off while its order was being sent: the order's
+	 *                                     failure record when it was first put off (failure_record()). Null if it wasn't.
 	 */
-	public function execute_send( $event, $order_id = 0, $reason = '', $resends = 0 ) {
+	public function execute_send( $event, $order_id = 0, $reason = '', $resends = 0, $failure_put_off = null ) {
+		if ( null !== $failure_put_off ) {
+			$failure_put_off = (string) $failure_put_off;
+		}
+
 		// The admin may have turned alerts off since this was queued.
 		if ( ! $this->alerts_enabled() ) {
 			Kunaki_Logger::debug( 'Alert skipped: alerts were turned off after it was queued.', array( 'event' => $event ) );
@@ -235,7 +249,11 @@ class Kunaki_Alerts {
 		// uncaught, it would skip the handling below for an alert that reached
 		// nobody, and an outage would stay flagged as reported.
 		try {
-			$message = $this->build_message( (string) $event, (int) $order_id, (string) $reason );
+			if ( self::EVENT_ORDER === $event && $this->check_order_again_after_send( (int) $order_id, (string) $reason, (int) $resends, $failure_put_off ) ) {
+				return;
+			}
+
+			$message = $this->build_message( (string) $event, (int) $order_id, (string) $reason, $failure_put_off );
 			if ( null === $message ) {
 				Kunaki_Logger::info( 'Alert not sent: the problem was dealt with before it could be sent, or the order no longer exists.', array( 'event' => $event, 'order_id' => $order_id ) );
 				return;
@@ -273,6 +291,61 @@ class Kunaki_Alerts {
 		if ( ! $delivered && in_array( $event, array( self::EVENT_ORDER, self::EVENT_PASSWORD, self::EVENT_CATCH_UP ), true ) ) {
 			$this->resend_later( (string) $event, (int) $order_id, (string) $reason, (int) $resends );
 		}
+	}
+
+	/**
+	 * Put off an order alert while the order is being sent.
+	 *
+	 * A Retry holds the order with a "started, no result yet" message until the
+	 * send ends, so a message built now would report that. Once the send's lock
+	 * can no longer be held, the job runs again, and whatever the send recorded
+	 * decides whether there is still anything to report. It is put off, not
+	 * dropped: a send can end without an alert of its own while the order stays
+	 * held (killed, or finding no Kunaki product on it). The job carries the
+	 * order's failure record as it was when first put off, so it isn't sent
+	 * after a newer failure that raised an alert of its own.
+	 *
+	 * Not for an alert sent now by the process that raised it: that describes
+	 * what it has just recorded, maybe while it holds the order's lock itself.
+	 *
+	 * @param int         $order_id        Order ID.
+	 * @param string      $reason          One of the REASON_* constants.
+	 * @param int         $resends         How many times this alert has already been sent again. Kept as it is.
+	 * @param string|null $failure_put_off The order's failure record when it was first put off, if it has been. Kept as it is.
+	 * @return bool True if the alert was put off. False to build and send it now.
+	 */
+	private function check_order_again_after_send( $order_id, $reason, $resends, $failure_put_off ) {
+		if ( $this->sending_now || ! Kunaki_Order_Fulfillment::submission_in_progress( $order_id ) ) {
+			return false;
+		}
+
+		if ( null === $failure_put_off ) {
+			// Read past this process's cache: the sender saved the order just now,
+			// a Retry its hold just before taking the lock. Whatever the send
+			// records from here on changes this.
+			$order = Kunaki_Order_Fulfillment::read_order_from_db( $order_id );
+			if ( ! $order ) {
+				return false;
+			}
+			$failure_put_off = self::failure_record( $order );
+		}
+
+		$context = array( 'order_id' => $order_id, 'reason' => $reason );
+		if ( function_exists( 'as_schedule_single_action' ) ) {
+			try {
+				$queued = as_schedule_single_action( time() + Kunaki_Order_Fulfillment::LOCK_TTL, self::SEND_ACTION, array( self::EVENT_ORDER, $order_id, $reason, $resends, $failure_put_off ), self::ACTION_GROUP );
+			} catch ( \Throwable $e ) {
+				$queued = $this->not_queued( $e );
+			}
+			if ( $queued ) {
+				Kunaki_Logger::info( 'Order alert put off: the order is being sent. It is checked again once the send is over.', $context );
+				return true;
+			}
+		}
+
+		// Better a message that says a Retry has no result yet than no alert.
+		Kunaki_Logger::info( 'Order alert could not be put off while the order is being sent. Sending it now.', $context );
+		return false;
 	}
 
 	/**
@@ -322,7 +395,7 @@ class Kunaki_Alerts {
 	/**
 	 * @return array{title: string, body: string, fields: array, severity: string}|null
 	 */
-	private function build_message( $event, $order_id, $reason ) {
+	private function build_message( $event, $order_id, $reason, $failure_put_off = null ) {
 		switch ( $event ) {
 			case self::EVENT_CIRCUIT_OPENED:
 				$cooldown = absint( get_option( 'kunaki_wc_circuit_cooldown', 5 ) );
@@ -350,7 +423,7 @@ class Kunaki_Alerts {
 				);
 
 			case self::EVENT_ORDER:
-				return $this->build_order_message( $order_id, $reason );
+				return $this->build_order_message( $order_id, $reason, $failure_put_off );
 
 			case self::EVENT_PASSWORD:
 				// Saved again, or readable again, before this job ran. Nothing to
@@ -403,7 +476,7 @@ class Kunaki_Alerts {
 		return null;
 	}
 
-	private function build_order_message( $order_id, $reason ) {
+	private function build_order_message( $order_id, $reason, $failure_put_off = null ) {
 		$order = function_exists( 'wc_get_order' ) ? wc_get_order( $order_id ) : false;
 		if ( ! $order ) {
 			return null;
@@ -417,6 +490,15 @@ class Kunaki_Alerts {
 			? 'DECLINED' === $order->get_meta( Kunaki_Order_Fulfillment::META_KUNAKI_STATUS ) && $order->has_status( array( 'processing', 'on-hold' ) )
 			: 'yes' === $order->get_meta( Kunaki_Order_Fulfillment::META_FULFILLMENT_EXHAUSTED ) && $order->has_status( 'processing' );
 		if ( ! $still_needed ) {
+			return null;
+		}
+
+		// Put off while the order was being sent, and a failure has been recorded
+		// since: one that held the order raised its own alert (or, like the
+		// catch-up's hold, was reported another way), so this would be older
+		// news under an earlier reason. A Retry's hold, saved just before its
+		// send took the lock, is part of the record it was put off with.
+		if ( null !== $failure_put_off && self::failure_record( $order ) !== $failure_put_off ) {
 			return null;
 		}
 
@@ -484,6 +566,20 @@ class Kunaki_Alerts {
 			'fields'   => $fields,
 			'severity' => self::SEVERITY_DANGER,
 		);
+	}
+
+	/**
+	 * The order's failure record as it is now: when the last failure was
+	 * recorded, and its message. Not the time alone, which is stored to the
+	 * second: Kunaki can turn an order down within the second the alert was
+	 * put off, or the second a Retry saved its hold. Hashed, so an error's text
+	 * isn't copied into Action Scheduler's job arguments.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return string
+	 */
+	private static function failure_record( $order ) {
+		return md5( (string) $order->get_meta( Kunaki_Order_Fulfillment::META_FULFILLMENT_FAILED ) . "\n" . (string) $order->get_meta( Kunaki_Order_Fulfillment::META_FULFILLMENT_LAST_ERROR ) );
 	}
 
 	private function alerts_enabled() {
