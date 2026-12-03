@@ -2861,6 +2861,33 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->assertSame( 'Connection timed out', $rows->rows['_kunaki_failed_100'] );
 	}
 
+	/**
+	 * The failure that uses the last attempt holds the order, but if that
+	 * isn't saved, the order isn't out of retries: its marker brings it back
+	 * as retrying, and the retry cron sends it again. Marked permanent, it
+	 * would come back held, with a permanent_failure alert and no
+	 * retries-exhausted note.
+	 */
+	public function test_marker_for_a_failure_that_uses_the_last_attempt_holds_the_bare_message() {
+		$order = $this->create_full_order_mock( 'PXZZ111111' );
+		Functions\expect( 'wp_remote_post' )->once()
+			->andReturn( new \WP_Error( 'timeout', 'Connection timed out' ) );
+		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '2' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_needs_shipping' )->andReturn( '' );
+		// Held in memory, as the save that fails would have saved it.
+		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_exhausted', 'yes' )->once();
+		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		$order->shouldReceive( 'delete_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		$order->shouldReceive( 'save_meta_data' )->once()->andThrow( new \RuntimeException( 'DB down' ) );
+		$order->shouldReceive( 'add_order_note' )->zeroOrMoreTimes();
+		$rows = $this->mock_wpdb_with_rows();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertSame( 'Connection timed out', $rows->rows['_kunaki_failed_100'] );
+	}
+
 	public function test_recover_permanent_marker_restores_the_order_as_held() {
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
