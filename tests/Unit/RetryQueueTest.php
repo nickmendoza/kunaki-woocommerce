@@ -3,6 +3,7 @@
 namespace Kunaki\Tests\Unit;
 
 use Brain\Monkey\Actions;
+use Brain\Monkey\Filters;
 use Brain\Monkey\Functions;
 use Mockery;
 use Kunaki_Order_Fulfillment;
@@ -944,6 +945,25 @@ class RetryQueueTest extends KunakiTestCase {
 			// Kunaki would answer with no options, so it isn't asked.
 			'unsupported country' => array( self::TWO_SHIPPING_OPTIONS, 'BR', 'kunaki_no_shipping_options', 0 ),
 		);
+	}
+
+	/**
+	 * Kunaki ships to Australia, but this store doesn't. The message mustn't
+	 * say Kunaki doesn't ship there.
+	 */
+	public function test_retry_to_a_country_the_store_took_off_asks_kunaki_nothing() {
+		$this->create_retry_order( self::HELD_WITHOUT_SHIPPING, false, 'AU' );
+		$this->shipping_response = self::TWO_SHIPPING_OPTIONS;
+		Filters\expectApplied( 'kunaki_wc_supported_countries' )->andReturnUsing( function ( $countries ) {
+			return array_values( array_diff( $countries, array( 'AU' ) ) );
+		} );
+
+		$result = $this->fulfillment->prepare_for_retry( 100 );
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'kunaki_no_shipping_options', $result->get_error_code() );
+		$this->assertSame( "Discs can't be shipped to this order's country, so it can't be sent to Kunaki.", $result->get_error_message() );
+		$this->assertSame( array(), $this->requests );
 	}
 
 	public function test_failed_lookup_on_a_declined_order_leaves_the_old_kunaki_order_in_place() {

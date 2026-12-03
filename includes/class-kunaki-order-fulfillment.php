@@ -1163,7 +1163,9 @@ class Kunaki_Order_Fulfillment {
 		if ( ! Kunaki_API_Client::is_supported_country( $country_code ) ) {
 			return new \WP_Error(
 				'kunaki_no_shipping_options',
-				__( "Kunaki does not ship to this order's country, so it can't be sent to Kunaki.", 'kunaki-woocommerce' )
+				// Not "Kunaki doesn't ship there": the store may have taken the
+				// country off with the kunaki_wc_supported_countries filter.
+				__( "Discs can't be shipped to this order's country, so it can't be sent to Kunaki.", 'kunaki-woocommerce' )
 			);
 		}
 
