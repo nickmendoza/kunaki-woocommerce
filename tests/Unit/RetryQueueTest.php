@@ -553,19 +553,24 @@ class RetryQueueTest extends KunakiTestCase {
 		$this->assertSame( 3, $this->saved['_kunaki_fulfillment_attempts'] );
 	}
 
-	public function test_no_alert_when_the_held_state_could_not_be_saved() {
+	public function test_no_alert_or_exhausted_note_when_the_held_state_could_not_be_saved() {
 		$order = $this->create_retry_order( array(
 			'_kunaki_fulfillment_error'    => 'Connection timed out',
 			'_kunaki_fulfillment_attempts' => 2,
 		), true );
 		$this->save_meta_throws = new \RuntimeException( 'Deadlock found' );
 		$this->kunaki_answers( new WP_Error( 'http_request_failed', 'Connection refused' ) );
-		// The durable marker brings the order back, and it alerts then.
+		// The durable marker brings the order back as retrying, and the cron
+		// sends it again, so it isn't out of retries yet. It alerts and notes
+		// that once a later failure holds it.
 		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
 
 		$this->fulfillment->run_queued_submission( 100 );
 
 		$this->assertSame( 0, $this->saves );
+		$notes = implode( "\n", $this->notes );
+		$this->assertStringContainsString( 'Kunaki fulfillment failed: Connection refused', $notes );
+		$this->assertStringNotContainsString( 'automatic retries exhausted', $notes );
 	}
 
 	public function test_record_failure_save_throws_still_releases_lock() {

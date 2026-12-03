@@ -574,14 +574,14 @@ class Kunaki_Order_Fulfillment {
 			// Note didn't persist — not worth leaking the caller's lock.
 		}
 
-		if ( $exhausted ) {
-			$this->note_retries_exhausted( $order );
-		}
-
 		// Only once the exhausted state is saved. If it wasn't, the durable
-		// marker brings the order back, and its eventual exhaustion alerts then.
+		// marker brings the order back as retrying, so it isn't out of retries
+		// yet: its eventual exhaustion notes and alerts then.
 		if ( ! $saved ) {
 			return;
+		}
+		if ( $exhausted ) {
+			$this->note_retries_exhausted( $order );
 		}
 		if ( $permanent && $alert ) {
 			self::notify_needs_attention( $order->get_id(), 'permanent_failure', $error_message );
