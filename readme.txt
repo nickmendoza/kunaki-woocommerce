@@ -3,7 +3,7 @@ Contributors: mobilecodemedia
 Tags: kunaki, woocommerce, fulfillment, cd, shipping
 Requires at least: 5.8
 Tested up to: 7.1
-Stable tag: 1.5.1
+Stable tag: 1.5.2
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -116,6 +116,17 @@ Yes. The plugin works with WooCommerce High-Performance Order Storage (custom or
 
 == Changelog ==
 
+= 1.5.2 =
+* Fix: An order could be sent to Kunaki twice, as two billed orders, when someone clicked Retry on it while the automatic retry was working through its list.
+* Fix: The automatic retry could mark an order as needing you just after a Retry had sent it.
+* Fix: A Retry that was interrupted (a request the host stopped, a fatal error, a server restart) left the order with no failure record, off the Kunaki Failures page, so it was never sent and nobody was told. It now stays listed, with a message saying when the Retry started and to check your Kunaki account before you retry it.
+* Change: An order that was retrying automatically, and whose Retry is interrupted, now waits for a click instead of being retried automatically, because Kunaki may already have it.
+* Change: Clicking Retry while the order is already being sent (a second click, or the automatic retry) sends nothing and says so.
+* Fix: Retry on an order whose products no longer have a Kunaki Product ID says so, and keeps the order listed with that reason.
+* Fix: An order whose last automatic attempt fails is marked as needing you straight away, with its alert, instead of showing "Retrying automatically" until the next retry run.
+* Fix: An order alert that fell due while the order was being sent described the Retry in progress. It now waits until the send is over, and goes out only if the order still needs you.
+* Dev: The `kunaki_wc_supported_countries` filter lets a store ship discs to fewer countries than Kunaki does.
+
 = 1.5.1 =
 * Fix: WordPress's older update screen switches the plugin off before an update and back on at the end, without telling the plugin either time. If the update was cut short, the plugin was left off with no record of when it went off, and orders paid before you switched it back on were never sent. The plugin now records it, and those orders are found like after any other deactivation. That screen is where the "View details" window's update button leads when the window was opened from Dashboard > Updates, and where "Update now" leads with JavaScript off.
 * This fix protects updates from 1.5.1 onward. It doesn't cover the update to 1.5.1 itself, because 1.5.0 is the version running that update. After this one update, check on the Plugins page that the plugin is active.
@@ -174,6 +185,9 @@ Yes. The plugin works with WooCommerce High-Performance Order Storage (custom or
 * Fix: Reset retry budget when admin manually retries an exhausted order.
 
 == Upgrade Notice ==
+
+= 1.5.2 =
+Fixes an order being sent to Kunaki twice when Retry was clicked during an automatic retry, and keeps the order of an interrupted Retry on the Kunaki Failures page.
 
 = 1.5.1 =
 Orders paid while WordPress's older update screen has the plugin switched off are now found. This doesn't cover the update to 1.5.1 itself: afterwards, check on the Plugins page that the plugin is active.
