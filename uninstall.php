@@ -43,8 +43,9 @@ if ( function_exists( 'as_unschedule_all_actions' ) ) {
 
 global $wpdb;
 
-// Clean up per-order locks. The durable markers are order data: they stop an
-// order being submitted twice, so they're only removed along with the order data.
+// Clean up per-order locks. The durable markers, and the record a send that
+// died leaves, are order data: they stop an order being submitted twice, so
+// they're only removed along with the order data.
 $kunaki_wc_patterns = array(
 	'_kunaki_lock_',
 	'_kunaki_sync_lock_',
@@ -52,6 +53,7 @@ $kunaki_wc_patterns = array(
 if ( $kunaki_wc_delete_data ) {
 	$kunaki_wc_patterns[] = '_kunaki_submitted_';
 	$kunaki_wc_patterns[] = '_kunaki_failed_';
+	$kunaki_wc_patterns[] = '_kunaki_sending_';
 }
 foreach ( $kunaki_wc_patterns as $kunaki_wc_prefix ) {
 	$wpdb->query( $wpdb->prepare(

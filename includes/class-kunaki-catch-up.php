@@ -516,13 +516,16 @@ class Kunaki_Catch_Up {
 			}
 		}
 
-		// Durable markers and the submission lock live in wp_options.
+		// Durable markers, the record of a send and the submission lock live in
+		// wp_options. A send record left by a send that died means the retry
+		// cron holds the order: it may be at Kunaki already.
 		global $wpdb;
 		$order_id = $order->get_id();
 		$rows     = (int) $wpdb->get_var( $wpdb->prepare(
-			"SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name IN (%s, %s, %s)",
+			"SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name IN (%s, %s, %s, %s)",
 			'_kunaki_submitted_' . $order_id,
 			'_kunaki_failed_' . $order_id,
+			Kunaki_Order_Fulfillment::SENDING_MARKER_PREFIX . $order_id,
 			'_kunaki_lock_' . $order_id
 		) );
 		if ( $rows > 0 ) {

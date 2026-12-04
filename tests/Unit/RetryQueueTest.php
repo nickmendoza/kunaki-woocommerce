@@ -258,11 +258,47 @@ class RetryQueueTest extends KunakiTestCase {
 		$left = $this->saved_at_send;
 		$this->assertSame( 'yes', $left['_kunaki_fulfillment_exhausted'] );
 		$this->assertStringContainsString( 'was started at 2026-12-01 14:02 and has not recorded a result', $left['_kunaki_fulfillment_last_error'] );
-		$this->assertStringContainsString( 'check your Kunaki account', $left['_kunaki_fulfillment_last_error'] );
+		$this->assertStringContainsString( 'Check your Kunaki account.', $left['_kunaki_fulfillment_last_error'] );
+		// What to do either way: a Retry of an order Kunaki has makes and bills it twice.
+		$this->assertStringContainsString( "If Kunaki has the order, don't retry", $left['_kunaki_fulfillment_last_error'] );
+		$this->assertStringContainsString( "If Kunaki doesn't have it, retry.", $left['_kunaki_fulfillment_last_error'] );
 		$this->assertNotEmpty( $left['_kunaki_fulfillment_failed_at'] );
 		// No ERROR: the retry cron must not pick it up, and the page shows the hold's message.
 		$this->assertArrayNotHasKey( '_kunaki_fulfillment_error', $left );
 		$this->assertArrayNotHasKey( '_kunaki_fulfillment_attempts', $left );
+	}
+
+	/**
+	 * Retry's hold is its record of the send. A send record as well would make
+	 * the admin's next Retry, after an interrupted one, hold the order again
+	 * instead of sending it.
+	 */
+	public function test_prepare_for_retry_writes_no_send_record_of_its_own() {
+		$this->create_retry_order( array(
+			'_kunaki_fulfillment_exhausted'  => 'yes',
+			'_kunaki_fulfillment_last_error' => 'Retries exhausted: Kunaki was unreachable.',
+		), true );
+		$this->kunaki_answers( new WP_Error( 'http_request_failed', 'Connection timed out' ) );
+		$inserted = new \ArrayObject();
+		$wpdb     = Mockery::mock( 'wpdb' );
+		$wpdb->options = 'wp_options';
+		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( function ( $query, ...$args ) {
+			return array( 'query' => $query, 'args' => $args );
+		} );
+		$wpdb->shouldReceive( 'query' )->andReturnUsing( function ( $prepared ) use ( $inserted ) {
+			if ( 0 === strpos( $prepared['query'], 'INSERT IGNORE' ) ) {
+				$inserted[] = $prepared['args'][0];
+			}
+			return 1;
+		} );
+		$wpdb->shouldReceive( 'get_var' )->andReturn( null );
+		$wpdb->shouldReceive( 'delete' )->andReturn( true );
+		$GLOBALS['wpdb'] = $wpdb;
+
+		$this->fulfillment->prepare_for_retry( 100 );
+
+		$this->assertContains( 'send', $this->events );
+		$this->assertSame( array( '_kunaki_lock_100' ), $inserted->getArrayCopy() );
 	}
 
 	public function test_retry_that_fails_again_is_retried_automatically() {
