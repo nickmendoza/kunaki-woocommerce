@@ -77,6 +77,8 @@ class UninstallTest extends KunakiTestCase {
 		$this->assertNotContains( '_kunaki_tracking_id', $this->deleted_keys );
 		$this->assertNotContains( '_kunaki_product_id', $this->deleted_keys );
 		$this->assertNotContains( '_kunaki_submitted_%', $this->deleted_keys );
+		// A send that died leaves this, so the order is held, not sent again.
+		$this->assertNotContains( '_kunaki_sending_%', $this->deleted_keys );
 		// The shipping an admin accepted at Retry is part of the order's history.
 		$this->assertNotContains( '_kunaki_chosen_shipping', $this->deleted_keys );
 		$this->assertNotContains( '_kunaki_needs_shipping', $this->deleted_keys );
@@ -101,6 +103,7 @@ class UninstallTest extends KunakiTestCase {
 		$this->assertContains( '_kunaki_tracking_id', $this->deleted_keys );
 		$this->assertContains( '_kunaki_product_id', $this->deleted_keys );
 		$this->assertContains( '_kunaki_submitted_%', $this->deleted_keys );
+		$this->assertContains( '_kunaki_sending_%', $this->deleted_keys );
 		$this->assertContains( '_kunaki_chosen_shipping', $this->deleted_keys );
 		$this->assertContains( '_kunaki_needs_shipping', $this->deleted_keys );
 		$this->assertContains( 'kunaki_wc_catch_up', $deleted );
