@@ -431,6 +431,69 @@ class AlertsTest extends KunakiTestCase {
 		$this->assertStringContainsString( 'billed separately', $this->mails[0]['body'] );
 	}
 
+	public function test_interrupted_send_is_queued_like_any_order_alert() {
+		$this->enable_alerts();
+		$this->add_order( 42 );
+
+		( new Kunaki_Alerts() )->handle_order_needs_attention( 42, Kunaki_Alerts::REASON_INTERRUPTED );
+
+		$this->assertCount( 1, $this->jobs );
+		$this->assertSame( array( 'order_needs_attention', 42, 'interrupted_send' ), $this->jobs[0]['args'] );
+	}
+
+	public function test_interrupted_send_email_says_to_check_kunaki_and_what_to_do_either_way() {
+		$this->enable_alerts();
+		$this->add_order( 42, array( '_kunaki_fulfillment_last_error' => 'An automatic send of this order to Kunaki started at 2026-12-03 10:00 and stopped.' ) );
+
+		( new Kunaki_Alerts() )->handle_order_needs_attention( 42, Kunaki_Alerts::REASON_INTERRUPTED );
+		$this->run_jobs();
+
+		$this->assertCount( 1, $this->mails );
+		$this->assertSame( '[Test Store] Check Kunaki for order #1042', $this->mails[0]['subject'] );
+		$body = $this->mails[0]['body'];
+		$this->assertStringContainsString( "It is not known whether Kunaki received it, so it won't be sent again automatically.", $body );
+		$this->assertStringContainsString( "If Kunaki has it, don't retry: it would be made and billed twice.", $body );
+		$this->assertStringContainsString( "If Kunaki doesn't have it, retry from the order page.", $body );
+		$this->assertStringContainsString( 'https://example.test/edit/42', $body );
+		// Not the permanent failure's advice, which would have the owner send it again.
+		$this->assertStringNotContainsString( 'Fix the problem', $body );
+		// The order's own message says the same at more length, so it isn't repeated here.
+		$this->assertStringNotContainsString( 'started at 2026-12-03 10:00', $body );
+	}
+
+	public function test_interrupted_send_slack_post_names_the_order_only() {
+		$this->enable_slack();
+		$this->add_order( 42 );
+
+		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_INTERRUPTED );
+
+		$payload = json_decode( $this->posts[0]['args']['body'], true );
+		$this->assertSame( 'Check Kunaki for order #1042', $payload['text'] );
+		$this->assertSame( 'danger', $payload['attachments'][0]['color'] );
+		$this->assertSame( array( array( 'title' => 'Order', 'value' => '#1042', 'short' => true ) ), $payload['attachments'][0]['fields'] );
+	}
+
+	/**
+	 * @dataProvider interrupted_orders_no_longer_waiting
+	 */
+	public function test_interrupted_send_is_not_alerted_for_an_order_no_longer_waiting( $meta, $status ) {
+		$this->enable_alerts();
+		$this->add_order( 42, $meta, $status );
+
+		( new Kunaki_Alerts() )->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_INTERRUPTED );
+
+		$this->assertSame( array(), $this->mails );
+	}
+
+	public function interrupted_orders_no_longer_waiting() {
+		return array(
+			// Retried and sent, or retried and back to retrying: either way the hold is gone.
+			'no longer held' => array( array( '_kunaki_fulfillment_exhausted' => '' ), 'processing' ),
+			// A send record found on a cancelled order holds it too, but there's nothing waiting to be sent.
+			'cancelled'      => array( array(), 'cancelled' ),
+		);
+	}
+
 	public function test_every_order_gets_its_own_alert() {
 		$this->enable_alerts();
 		$this->add_order( 1 );

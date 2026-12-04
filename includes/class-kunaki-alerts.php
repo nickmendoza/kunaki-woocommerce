@@ -30,6 +30,8 @@ class Kunaki_Alerts {
 	const REASON_RETRIES_EXHAUSTED = 'retries_exhausted';
 	const REASON_PERMANENT_FAILURE = 'permanent_failure';
 	const REASON_DECLINED          = 'declined';
+	// A send died while it waited for Kunaki, so it isn't known whether Kunaki has the order.
+	const REASON_INTERRUPTED       = 'interrupted_send';
 
 	// One outage alert per outage, however often the circuit flaps. This row is
 	// written with INSERT IGNORE when the outage alert is queued, so only one
@@ -143,7 +145,7 @@ class Kunaki_Alerts {
 	 */
 	public function handle_order_needs_attention( $order_id, $reason ) {
 		$order_id = (int) $order_id;
-		if ( $order_id <= 0 || ! in_array( $reason, array( self::REASON_RETRIES_EXHAUSTED, self::REASON_PERMANENT_FAILURE, self::REASON_DECLINED ), true ) ) {
+		if ( $order_id <= 0 || ! in_array( $reason, array( self::REASON_RETRIES_EXHAUSTED, self::REASON_PERMANENT_FAILURE, self::REASON_DECLINED, self::REASON_INTERRUPTED ), true ) ) {
 			return;
 		}
 		$this->dispatch( self::EVENT_ORDER, $order_id, (string) $reason );
@@ -537,6 +539,20 @@ class Kunaki_Alerts {
 				$fields = array(
 					array( 'title' => __( 'Error', 'kunaki-woocommerce' ), 'value' => $error, 'short' => false ),
 				);
+				break;
+
+			case self::REASON_INTERRUPTED:
+				// Not the permanent failure's "fix the problem, then retry": there is
+				// no problem to fix, and a Retry of an order Kunaki already has
+				// makes and bills it twice. The order's message gives the time.
+				$title  = sprintf( /* translators: %s: order number */ __( 'Check Kunaki for order #%s', 'kunaki-woocommerce' ), $number );
+				$body   = sprintf(
+					/* translators: 1: order number, 2: order URL */
+					__( "Order #%1\$s was being sent to Kunaki when the send stopped, before Kunaki's answer was recorded. It is not known whether Kunaki received it, so it won't be sent again automatically.\n\nCheck your Kunaki account for this order.\n- If Kunaki has it, don't retry: it would be made and billed twice. Complete the order by hand. Its tracking won't sync.\n- If Kunaki doesn't have it, retry from the order page.\n\nOrder: %2\$s", 'kunaki-woocommerce' ),
+					$number,
+					$url
+				);
+				$fields = array();
 				break;
 
 			case self::REASON_DECLINED:
