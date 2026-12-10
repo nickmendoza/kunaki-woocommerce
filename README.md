@@ -339,7 +339,7 @@ Mocks can't catch everything. For example, WooCommerce ignores `meta_query` on o
 tests/e2e/run.sh
 ```
 
-It needs Docker and Python 3, and takes a few minutes. See [tests/e2e/README.md](tests/e2e/README.md) for what it covers.
+It needs Docker and Python 3, and takes a few minutes. CI also runs it on every pull request to `main`. See [tests/e2e/README.md](tests/e2e/README.md) for what it covers.
 
 ## Roadmap
 
