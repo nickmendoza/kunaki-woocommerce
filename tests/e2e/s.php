@@ -691,8 +691,21 @@ case 'save_lost':
  $before=$sent(); update_option('mock_kunaki_mode','no_id'); $c=$send(['key'=>'_kunaki_fulfillment']); $hit=$hits(); update_option('mock_kunaki_mode','ok');
  $kept=(bool)$row("_kunaki_sending_$c"); $cron(); $run_alerts();
  t('save lost: a success with no order ID whose hold is lost keeps its send record, then is held with one alert', $hit && $kept && $is_held($c) && $alerted($c) && !$row("_kunaki_sending_$c") && 1===$sent()-$before, [$kept,$why($c)]);
+ // 4. Kunaki accepts the order, and every write of "sent" is lost in that request: the backup sent record keeps Kunaki's ID,
+ // and the next send restores the order instead of sending it again.
+ $before=$sent(); $d=$send(['key'=>"'_kunaki_submitted'"]); $hit=$hits(); $backup=$row("_kunaki_submitted_$d"); $toggle($d); $o=$fresh($d);
+ t('save lost: an accepted order whose "sent" write is always lost is restored from its backup, not sent again', $hit && $backup && 'yes'===$o->get_meta('_kunaki_submitted') && $backup===$o->get_meta('_kunaki_order_id') && !$row("_kunaki_submitted_$d") && 1===$sent()-$before, [$backup,$why($d)]);
+ // 5. The same write lost once: saved again in the same request, so no backup record is needed.
+ $before=$sent(); $e=$send(['key'=>"'_kunaki_submitted'",'once'=>true]); $hit=$hits(); $backup=$row("_kunaki_submitted_$e"); $o=$fresh($e); $marked='yes'===$o->get_meta('_kunaki_submitted'); $toggle($e);
+ t('save lost: an accepted order whose "sent" write is lost once is marked sent in the same request, and not sent again', $hit && $marked && !$backup && 1===$sent()-$before, [$marked,$backup,$why($e)]);
+ // 6. The backup sent record is restored, and that save is lost once: the backup stays, and the next send restores it.
+ $before=$sent(); $GLOBALS['mails']=[]; $f=mk($ids['disc'],0,'processing'); global $wpdb;
+ $wpdb->insert($wpdb->options,['option_name'=>"_kunaki_submitted_$f",'option_value'=>'KUNBACKUP','autoload'=>'no']);
+ $GLOBALS['sl']=['key'=>"'_kunaki_submitted'",'once'=>true,'armed'=>true]; $run_job($f); $hit=$hits(); $GLOBALS['sl']=null;
+ $backup=$row("_kunaki_submitted_$f"); $toggle($f); $o=$fresh($f);
+ t('save lost: a restore from the backup sent record whose save is lost keeps the backup, and the next send restores it', $hit && 'KUNBACKUP'===$backup && 'yes'===$o->get_meta('_kunaki_submitted') && 'KUNBACKUP'===$o->get_meta('_kunaki_order_id') && !$row("_kunaki_submitted_$f") && 0===$sent()-$before, [$backup,$why($f)]);
  global $wpdb; t('save lost: no send record is left behind', 0===(int)$wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE '\\_kunaki\\_sending\\_%'"));
- foreach([$a,$b,$c] as $x) $fresh($x)->update_status('cancelled');
+ foreach([$a,$b,$c,$d,$e,$f] as $x) $fresh($x)->update_status('cancelled');
  foreach($was as $opt=>$v){ if(false===$v) delete_option($opt); else update_option($opt,$v); }
  if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
  break;

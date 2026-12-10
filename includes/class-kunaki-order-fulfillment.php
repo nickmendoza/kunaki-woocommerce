@@ -438,8 +438,15 @@ class Kunaki_Order_Fulfillment {
 		$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
 		$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
 
+		// Checked in the database, not taken from the save: WooCommerce carries
+		// on when a write fails without throwing, and an order Kunaki has that
+		// isn't marked sent here is sent again by the next status change.
+		$sent_as = array( self::META_KUNAKI_SUBMITTED => 'yes', self::META_KUNAKI_ORDER_ID => $result );
 		try {
 			$order->save();
+			if ( ! static::saved_as( $order_id, $sent_as ) ) {
+				throw new \RuntimeException( 'The order was saved without its Kunaki order ID.' );
+			}
 		} catch ( \Throwable $e ) {
 			// Order exists at Kunaki but meta failed to persist — mark submitted
 			// directly so the hook never resubmits a duplicate.
@@ -447,6 +454,9 @@ class Kunaki_Order_Fulfillment {
 			$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
 			try {
 				$order->save_meta_data();
+				if ( ! static::saved_as( $order_id, $sent_as ) ) {
+					throw new \RuntimeException( 'The order was saved without its Kunaki order ID.' );
+				}
 				$outcome_saved = true;
 			} catch ( \Throwable $_ ) {
 				// Last resort: write a durable marker directly to wp_options so
@@ -535,8 +545,11 @@ class Kunaki_Order_Fulfillment {
 		$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
 		try {
 			$order->save();
+			if ( ! static::saved_as( $order_id, array( self::META_KUNAKI_SUBMITTED => 'yes', self::META_KUNAKI_ORDER_ID => $kunaki_order_id ) ) ) {
+				throw new \RuntimeException( 'The restored order was saved without its Kunaki order ID.' );
+			}
 		} catch ( \Throwable $_ ) {
-			// Still can't save — leave the marker for the next attempt.
+			// Still can't save, or the save didn't land — leave the marker for the next attempt.
 			return;
 		}
 		$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_submitted_' . $order_id ) );

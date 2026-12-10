@@ -2128,6 +2128,65 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
 	}
 
+	public function test_a_sent_order_whose_save_is_lost_is_marked_sent_by_saving_its_meta_again() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		// The first read-back finds it unsaved, the one after save_meta_data() finds it saved.
+		$answers                            = array( false, true );
+		FulfillmentWithReadBack::$read_back = function () use ( &$answers ) {
+			return array_shift( $answers );
+		};
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$sent_as = array( '_kunaki_submitted' => 'yes', '_kunaki_order_id' => 'KUN777' );
+		$this->assertSame( array( $sent_as, $sent_as ), FulfillmentWithReadBack::$asked );
+		$this->assertSame( 1, $this->meta_saves );
+		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function test_a_sent_order_whose_saves_are_all_lost_keeps_kunakis_id_in_its_backup_record() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$this->writes_lost( '_kunaki_submitted' );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// The next send of this order restores it as sent instead of sending it again.
+		$this->assertSame( 'KUN777', $db->rows['_kunaki_submitted_100'] );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function test_a_sent_order_that_nothing_could_record_keeps_its_lock_and_send_record() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$this->writes_lost( '_kunaki_submitted' );
+		$db->refuse[]       = '_kunaki_submitted_100';
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows, 'Kunaki has the order: once the lock expires, it is held, not sent again.' );
+		$this->assertArrayHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function test_a_restore_from_the_backup_sent_record_whose_save_is_lost_keeps_both_records() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_submitted_100' => 'KUN555', '_kunaki_sending_100' => (string) ( time() - 600 ) ) );
+		$this->writes_lost( '_kunaki_submitted' );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertNotContains( 'request', $db->log );
+		$this->assertSame( array( array( '_kunaki_submitted' => 'yes', '_kunaki_order_id' => 'KUN555' ) ), FulfillmentWithReadBack::$asked );
+		// The next process to take the order's lock restores it again.
+		$this->assertSame( 'KUN555', $db->rows['_kunaki_submitted_100'] );
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
 	/**
 	 * @dataProvider backup_failure_records
 	 */
