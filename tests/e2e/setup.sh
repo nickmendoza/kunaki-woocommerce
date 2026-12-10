@@ -2,6 +2,11 @@ set -e
 cd /var/www/html
 wp core install --url=http://127.0.0.1:18088 --title=Stage --admin_user=admin --admin_password=stagepass --admin_email=a@example.test --skip-email >/dev/null
 wp plugin install woocommerce --version=11.2.2 --activate >/dev/null 2>&1
+# WooCommerce redirects to its setup wizard on the next admin_init after it is
+# activated. WP-CLI 3 runs `wp plugin activate` in the admin context, so the
+# redirect fired there and ended that command silently, with exit code 0 and
+# the plugin left inactive. Nobody sees the wizard here: skip it.
+wp transient delete _wc_activation_redirect >/dev/null 2>&1 || true
 mkdir -p wp-content/plugins/kunaki-woocommerce wp-content/mu-plugins
 cd /src && tar cf - --exclude=vendor --exclude=tests --exclude=.git --exclude=.claude --exclude=claude --exclude=claude.zip --exclude=.idea . | tar xf - -C /var/www/html/wp-content/plugins/kunaki-woocommerce
 cd /var/www/html
@@ -10,6 +15,8 @@ cd /var/www/html
 mkdir -p wp-content/plugins/kunaki-woocommerce/vendor
 cp -R /src/vendor/yahnis-elsts wp-content/plugins/kunaki-woocommerce/vendor/
 wp plugin activate kunaki-woocommerce >/dev/null
+# A command that exits early can still report success, so check the result.
+wp plugin is-active kunaki-woocommerce || { echo "setup: kunaki-woocommerce is not active after activation." >&2; exit 1; }
 # The update the real update screen installs: this copy, labelled 99.0.0. It is
 # under wp-content because the CLI and web containers share only that volume.
 wp eval '$src=WP_PLUGIN_DIR."/kunaki-woocommerce"; $dir=WP_CONTENT_DIR."/e2e-zips"; wp_mkdir_p($dir);

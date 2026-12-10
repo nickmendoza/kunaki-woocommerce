@@ -29,5 +29,6 @@ services:
     volumes:
       - wpdata:/var/www/html
       - ../..:/src:ro
+      - ./php-cli.ini:/usr/local/etc/php/conf.d/zz-e2e-cli.ini:ro
     entrypoint: ["sleep","infinity"]
 volumes: { wpdata: {} }
