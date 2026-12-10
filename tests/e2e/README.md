@@ -16,6 +16,8 @@ The full output goes to `tests/e2e/out.txt`, and WP-CLI's stderr to `tests/e2e/e
 
 CI runs it too, as the `e2e` job in `.github/workflows/ci.yml`, on every pull request to `main` and every push to `main`. When it fails, both files are attached to the run as the `e2e-output` artifact. If it fails where a local run passes, look for the cause in the scenario (shared state, timing) before re-running.
 
+The Docker images in `docker-compose.yml` use floating tags on purpose, so a new WordPress or WP-CLI shows up here early. CI pulls the latest each run, while a local run uses whatever images Docker has cached, so a failure on a pull request that didn't touch the harness may come from a new image. Check with `docker compose pull`, then run it again locally. That is how WP-CLI 3 and WordPress 7.2 showed up (see the comments in `setup.sh` and `php-cli.ini`). WooCommerce stays pinned in `setup.sh`.
+
 ## What's real and what's faked
 
 - **Real:** WordPress, WooCommerce (pinned in `setup.sh`), MariaDB, Action Scheduler, the Store API, the block cart and checkout pages, and the admin screens.
