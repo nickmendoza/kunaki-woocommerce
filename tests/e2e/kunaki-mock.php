@@ -17,7 +17,10 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 		$dearer = get_option( 'mock_kunaki_two_rates' ) ? '<Option><Description>UPS Ground</Description><DeliveryTime>1-5 business days</DeliveryTime><Price>9.80</Price></Option>' : '';
 		$r = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText>' . $dearer . '<Option><Description>USPS First Class Mail</Description><DeliveryTime>2-5 business days</DeliveryTime><Price>6.29</Price></Option></Response>';
 	} elseif ( 0 === strpos( $body, '<Order>' ) ) {
-		$r = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>KUN' . count( $log ) . '</OrderId></Response>';
+		// 'no_id': a success answer that carries no order ID.
+		$r = 'no_id' === get_option( 'mock_kunaki_mode', 'ok' )
+			? '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText></Response>'
+			: '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>KUN' . count( $log ) . '</OrderId></Response>';
 	} else {
 		$r = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderStatus>' . get_option( 'mock_kunaki_status', 'PROCESSING' ) . '</OrderStatus><TrackingType>USPS</TrackingType><TrackingId>9400</TrackingId></Response>';
 	}

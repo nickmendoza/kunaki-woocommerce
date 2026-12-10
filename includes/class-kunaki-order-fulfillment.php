@@ -29,6 +29,12 @@ class Kunaki_Order_Fulfillment {
 	/** Follows either prefix above when restoring the order must not raise an alert of its own. */
 	const NO_ALERT_MARKER_PREFIX = '[kunaki-no-alert] ';
 
+	// A wp_options row per automatic send, holding when it started. Written just
+	// before the Kunaki request and deleted once its result is saved, so one
+	// that outlives the send's lock means the send died while it waited for
+	// Kunaki. Order data, like the other durable markers: it stops a duplicate.
+	const SENDING_MARKER_PREFIX = '_kunaki_sending_';
+
 	const SUBMIT_ACTION = 'kunaki_wc_submit_order';
 	const ACTION_GROUP  = 'kunaki-woocommerce';
 
@@ -181,7 +187,8 @@ class Kunaki_Order_Fulfillment {
 	 *
 	 * An uncaught exception would leave the order with no failure meta, so the
 	 * retry cron would never find it. Record it as a failure instead so it is
-	 * retried and visible on the Failures page.
+	 * retried and visible on the Failures page. Not when the send's record is
+	 * still there, or the order is held: the retry cron holds it then, or has.
 	 *
 	 * @param int $order_id WooCommerce order ID.
 	 */
@@ -198,8 +205,29 @@ class Kunaki_Order_Fulfillment {
 			$this->handle_order_processing( absint( $order_id ) );
 		} catch ( \Throwable $e ) {
 			Kunaki_Logger::error( 'Queued submission threw.', array( 'order_id' => $order_id, 'error' => $e->getMessage() ) );
-			$order = wc_get_order( absint( $order_id ) );
-			if ( $order && 'yes' !== $order->get_meta( self::META_KUNAKI_SUBMITTED ) ) {
+
+			// If it threw after the send was recorded, whether Kunaki got the
+			// order is unknown. The record stays, and the next retry cron run
+			// holds the order. The lock is released by now, so the cron may
+			// already have: a failure recorded here would make the order
+			// retrying again, and the cron would send it.
+			global $wpdb;
+			$sending = $wpdb->get_var( $wpdb->prepare(
+				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+				self::SENDING_MARKER_PREFIX . absint( $order_id )
+			) );
+			if ( $sending ) {
+				Kunaki_Logger::info( 'The send was recorded before it threw. The retry cron holds the order.', array( 'order_id' => $order_id ) );
+				return;
+			}
+
+			// Read after the record, past the cache: a hold is saved before its
+			// record is deleted, so one made since is seen here. A held order is
+			// listed already, and waits for a person.
+			$order = self::read_order_from_db( absint( $order_id ) );
+			if ( $order
+				&& 'yes' !== $order->get_meta( self::META_KUNAKI_SUBMITTED )
+				&& 'yes' !== $order->get_meta( self::META_FULFILLMENT_EXHAUSTED ) ) {
 				$this->record_failure( $order, $e->getMessage() );
 			}
 		}
@@ -208,10 +236,12 @@ class Kunaki_Order_Fulfillment {
 	/**
 	 * Handle order transition to "processing" status.
 	 *
-	 * @param int           $order_id WooCommerce order ID.
-	 * @param WC_Order|null $order    WooCommerce order object.
+	 * @param int           $order_id   WooCommerce order ID.
+	 * @param WC_Order|null $order      WooCommerce order object.
+	 * @param bool          $hold_saved Whether the caller has saved the order held for this send already (Retry).
+	 *                                  Then no send record is written: the hold is the record.
 	 */
-	public function handle_order_processing( $order_id, $order = null ) {
+	public function handle_order_processing( $order_id, $order = null, $hold_saved = false ) {
 		if ( is_null( $order ) ) {
 			$order = wc_get_order( $order_id );
 		}
@@ -228,31 +258,16 @@ class Kunaki_Order_Fulfillment {
 
 		global $wpdb;
 
-		// Acquire an atomic lock to prevent concurrent submissions.
-		// Uses a single row in wp_options with the expiry timestamp as the value.
 		$lock_option = '_kunaki_lock_' . $order_id;
-		$lock_expiry = time() + self::LOCK_TTL;
-
-		// Atomically delete any expired lock (no SELECT-then-DELETE race).
-		$wpdb->query( $wpdb->prepare(
-			"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value < %s",
-			$lock_option,
-			(string) time()
-		) );
-
-		// Atomic acquire — INSERT IGNORE on a single row, only one process wins.
-		$acquired = $wpdb->query( $wpdb->prepare(
-			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
-			$lock_option,
-			(string) $lock_expiry
-		) );
-
-		if ( ! $acquired ) {
+		if ( ! self::acquire_lock( $order_id ) ) {
 			Kunaki_Logger::debug( 'Could not acquire lock, another process is submitting.', array( 'order_id' => $order_id ) );
 			return;
 		}
 
-		$retain_lock = false;
+		$retain_lock    = false;
+		$sending_option = self::SENDING_MARKER_PREFIX . $order_id;
+		$sending_marked = false;
+		$outcome_saved  = false;
 
 		try {
 
@@ -274,29 +289,20 @@ class Kunaki_Order_Fulfillment {
 			$fallback_option
 		) );
 		if ( $fallback_value ) {
-			Kunaki_Logger::info( 'Found fallback submitted marker, restoring meta.', array( 'order_id' => $order_id, 'kunaki_order_id' => $fallback_value ) );
-			$order->update_meta_data( self::META_KUNAKI_ORDER_ID, $fallback_value );
-			$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
-			$order->delete_meta_data( self::META_FULFILLMENT_ERROR );
-			$order->delete_meta_data( self::META_FULFILLMENT_FAILED );
-			$order->delete_meta_data( self::META_FULFILLMENT_ATTEMPTS );
-			$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
-			$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
-			try {
-				$order->save();
-			} catch ( \Throwable $_ ) {
-				// Still can't save — leave the marker for the next attempt.
-				return;
-			}
-			$wpdb->delete( $wpdb->options, array( 'option_name' => $fallback_option ) );
-			$order->add_order_note(
-				sprintf(
-					/* translators: %s: Kunaki order ID */
-					__( 'Order submitted to Kunaki successfully. Kunaki Order ID: %s (recovered from fallback marker)', 'kunaki-woocommerce' ),
-					$fallback_value
-				),
-				false
-			);
+			$this->restore_submitted_marker( $order, $fallback_value );
+			return;
+		}
+
+		// An earlier send left its record: it died while it waited for Kunaki, so
+		// it isn't known whether Kunaki has the order. Held, not sent again. Read
+		// under the lock: a live sender holds it until it has deleted its record.
+		$started = $wpdb->get_var( $wpdb->prepare(
+			"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+			$sending_option
+		) );
+		if ( $started ) {
+			Kunaki_Logger::error( 'An earlier send of this order died while it waited for Kunaki. Holding it.', array( 'order_id' => $order_id, 'started' => $started ) );
+			$this->hold_interrupted_send( $order, (int) $started );
 			return;
 		}
 
@@ -363,6 +369,26 @@ class Kunaki_Order_Fulfillment {
 			return;
 		}
 
+		// Record that this send started. The lock expires, so if this process
+		// dies while it waits for Kunaki, the record is what says so: the next
+		// process to meet it holds the order instead of sending it again.
+		// Retry's hold, saved before the lock, is its own record.
+		if ( ! $hold_saved ) {
+			$sending_marked = (bool) $wpdb->query( $wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+				$sending_option,
+				(string) time()
+			) );
+			if ( ! $sending_marked ) {
+				Kunaki_Logger::error( 'Could not record the start of the send. Not sending.', array( 'order_id' => $order_id ) );
+				$this->record_failure(
+					$order,
+					__( 'The start of this send could not be recorded, so the order was not sent. It is retried automatically.', 'kunaki-woocommerce' )
+				);
+				return;
+			}
+		}
+
 		// Submit to Kunaki.
 		$api    = new Kunaki_API_Client();
 		$result = $api->submit_order( $address, $shipping_description, array_values( $kunaki_products ) );
@@ -370,14 +396,20 @@ class Kunaki_Order_Fulfillment {
 		if ( is_wp_error( $result ) ) {
 			Kunaki_Logger::error( 'Kunaki submission failed.', array( 'order_id' => $order_id, 'error' => $result->get_error_message() ) );
 			$this->record_failure( $order, $result->get_error_message(), $result->get_error_code() );
+			$outcome_saved = true;
 			return;
 		}
 
+		// Kunaki answered success, so it has most likely made the order, but
+		// there is no ID to look it up by. Sent again, it could be made and
+		// billed twice: held instead, like a send that died. The hold deletes
+		// the send's record once it is saved; if it isn't, the record stays and
+		// the next process to meet it holds the order then.
 		if ( '' === $result ) {
-			Kunaki_Logger::error( 'Kunaki returned success but no Order ID.', array( 'order_id' => $order_id ) );
-			$this->record_failure(
+			Kunaki_Logger::error( 'Kunaki returned success but no Order ID. Holding it.', array( 'order_id' => $order_id ) );
+			$this->hold_send_of_unknown_outcome(
 				$order,
-				__( 'API returned success but no Order ID.', 'kunaki-woocommerce' )
+				__( "Kunaki answered that it accepted this order but sent no Kunaki order ID, so it is not known whether Kunaki has it. It won't be sent again automatically. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Complete this order by hand; its tracking won't sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' )
 			);
 			return;
 		}
@@ -405,6 +437,7 @@ class Kunaki_Order_Fulfillment {
 			$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
 			try {
 				$order->save_meta_data();
+				$outcome_saved = true;
 			} catch ( \Throwable $_ ) {
 				// Last resort: write a durable marker directly to wp_options so
 				// the order is never resubmitted, even after the lock expires.
@@ -413,10 +446,14 @@ class Kunaki_Order_Fulfillment {
 					'_kunaki_submitted_' . $order_id,
 					$result
 				) );
+				$outcome_saved = (bool) $marker_written;
 				if ( ! $marker_written ) {
 					// Nothing persisted — keep the lock so the order can't be
 					// resubmitted until it expires and someone intervenes.
-					Kunaki_Logger::error( 'CATASTROPHIC — Could not write durable marker. Lock retained.', array( 'order_id' => $order_id ) );
+					// Kunaki has the order, and this log is the only place its ID
+					// is kept: the order is held as an interrupted send once the
+					// lock expires, and the admin looks it up at Kunaki.
+					Kunaki_Logger::error( 'CATASTROPHIC — Could not write durable marker. Lock retained.', array( 'order_id' => $order_id, 'kunaki_order_id' => $result ) );
 					$retain_lock = true;
 					return;
 				}
@@ -428,6 +465,8 @@ class Kunaki_Order_Fulfillment {
 			) );
 			return;
 		}
+
+		$outcome_saved = true;
 
 		// Clean up any fallback markers from previous failed attempts.
 		$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_submitted_' . $order_id ) );
@@ -449,10 +488,101 @@ class Kunaki_Order_Fulfillment {
 		Kunaki_Logger::info( 'Submitted to Kunaki.', array( 'order_id' => $order_id, 'kunaki_order_id' => $result ) );
 
 		} finally {
+			// Kept when nothing about the result was saved, or when something
+			// threw in between: whether Kunaki got the order is unknown then.
+			if ( $sending_marked && $outcome_saved ) {
+				$wpdb->delete( $wpdb->options, array( 'option_name' => $sending_option ) );
+			}
 			if ( ! $retain_lock ) {
 				$wpdb->delete( $wpdb->options, array( 'option_name' => $lock_option ) );
 			}
 		}
+	}
+
+	/**
+	 * Mark an order sent, from the durable marker its send left.
+	 *
+	 * The marker is written when Kunaki accepted the order and the order itself
+	 * couldn't be saved. Called under the order's lock, with the order read
+	 * under it. The marker, and the send's record if it is still there, are
+	 * only deleted once the order is saved: if it isn't, the next process to
+	 * take the lock tries again.
+	 *
+	 * @param WC_Order $order           WooCommerce order.
+	 * @param string   $kunaki_order_id The marker's value: the Kunaki order ID.
+	 */
+	private function restore_submitted_marker( $order, $kunaki_order_id ) {
+		global $wpdb;
+		$order_id = $order->get_id();
+
+		Kunaki_Logger::info( 'Found fallback submitted marker, restoring meta.', array( 'order_id' => $order_id, 'kunaki_order_id' => $kunaki_order_id ) );
+		$order->update_meta_data( self::META_KUNAKI_ORDER_ID, $kunaki_order_id );
+		$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
+		$order->delete_meta_data( self::META_FULFILLMENT_ERROR );
+		$order->delete_meta_data( self::META_FULFILLMENT_FAILED );
+		$order->delete_meta_data( self::META_FULFILLMENT_ATTEMPTS );
+		$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
+		$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
+		try {
+			$order->save();
+		} catch ( \Throwable $_ ) {
+			// Still can't save — leave the marker for the next attempt.
+			return;
+		}
+		$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_submitted_' . $order_id ) );
+		// The send that wrote the marker may have kept its record: it is sent, so that goes too.
+		$wpdb->delete( $wpdb->options, array( 'option_name' => self::SENDING_MARKER_PREFIX . $order_id ) );
+		$order->add_order_note(
+			sprintf(
+				/* translators: %s: Kunaki order ID */
+				__( 'Order submitted to Kunaki successfully. Kunaki Order ID: %s (recovered from fallback marker)', 'kunaki-woocommerce' ),
+				$kunaki_order_id
+			),
+			false
+		);
+	}
+
+	/**
+	 * Hold an order whose earlier send died while it waited for Kunaki.
+	 *
+	 * Called under the order's lock, by the next process to find the send's
+	 * record. It isn't known whether Kunaki has the order, so it waits for a
+	 * person, and the alert says what to check. The record is only deleted once
+	 * the hold is saved: if it isn't, the next process to meet it holds the
+	 * order again, and alerts then.
+	 *
+	 * @param WC_Order $order   WooCommerce order.
+	 * @param int      $started When the send started (Unix time).
+	 */
+	private function hold_interrupted_send( $order, $started ) {
+		$this->hold_send_of_unknown_outcome(
+			$order,
+			sprintf(
+				/* translators: %s: date and time the send started, in the site's timezone */
+				__( "An automatic send of this order to Kunaki started at %s and stopped before Kunaki's answer was recorded, so it is not known whether Kunaki received it. It won't be sent again automatically. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Complete this order by hand; its tracking won't sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' ),
+				wp_date( 'Y-m-d H:i', $started )
+			)
+		);
+	}
+
+	/**
+	 * Hold an order that Kunaki may or may not have, and alert.
+	 *
+	 * Called under the order's lock: for a send that died while it waited for
+	 * Kunaki, and for a success answer that came without an order ID. The
+	 * send's record is only deleted once the hold is saved: if it isn't, the
+	 * next process to meet the record holds the order again, and alerts then.
+	 *
+	 * @param WC_Order $order   WooCommerce order.
+	 * @param string   $message The order's message: what happened, and what to check.
+	 */
+	private function hold_send_of_unknown_outcome( $order, $message ) {
+		if ( ! $this->record_failure( $order, $message, '', true, false ) ) {
+			return;
+		}
+		global $wpdb;
+		$wpdb->delete( $wpdb->options, array( 'option_name' => self::SENDING_MARKER_PREFIX . $order->get_id() ) );
+		self::notify_needs_attention( $order->get_id(), 'interrupted_send', $message );
 	}
 
 	/**
@@ -470,6 +600,34 @@ class Kunaki_Order_Fulfillment {
 		WC_Cache_Helper::invalidate_cache_group( 'orders' );
 		clean_post_cache( $order_id );
 		return wc_get_order( $order_id );
+	}
+
+	/**
+	 * Take the order's submission lock, if no other process holds it.
+	 *
+	 * A single row in wp_options, with the expiry time as its value. The
+	 * caller deletes it when done.
+	 *
+	 * @param int $order_id WooCommerce order ID.
+	 * @return bool Whether this process now holds the lock.
+	 */
+	private static function acquire_lock( $order_id ) {
+		global $wpdb;
+		$lock_option = '_kunaki_lock_' . $order_id;
+
+		// Atomically delete any expired lock (no SELECT-then-DELETE race).
+		$wpdb->query( $wpdb->prepare(
+			"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value < %s",
+			$lock_option,
+			(string) time()
+		) );
+
+		// Atomic acquire — INSERT IGNORE on a single row, only one process wins.
+		return (bool) $wpdb->query( $wpdb->prepare(
+			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+			$lock_option,
+			(string) ( time() + self::LOCK_TTL )
+		) );
 	}
 
 	/**
@@ -498,6 +656,7 @@ class Kunaki_Order_Fulfillment {
 	 * @param string   $error_code    WP_Error code (used to skip counting circuit-open rejections).
 	 * @param bool     $permanent     Whether the error is permanent (immediately mark exhausted, skip retry).
 	 * @param bool     $alert         Whether a permanent failure raises its own alert. False when the caller reports it another way.
+	 * @return bool Whether the order's meta was saved. False when only the durable marker could be written, or not even that.
 	 */
 	private function record_failure( $order, $error_message, $error_code = '', $permanent = false, $alert = true ) {
 		$skip_increment = $permanent || in_array( $error_code, array( 'kunaki_circuit_open', 'kunaki_credentials_invalid', 'kunaki_plugin_deactivated' ), true );
@@ -578,7 +737,7 @@ class Kunaki_Order_Fulfillment {
 		// marker brings the order back as retrying, so it isn't out of retries
 		// yet: its eventual exhaustion notes and alerts then.
 		if ( ! $saved ) {
-			return;
+			return false;
 		}
 		if ( $exhausted ) {
 			$this->note_retries_exhausted( $order );
@@ -588,6 +747,7 @@ class Kunaki_Order_Fulfillment {
 		} elseif ( $exhausted ) {
 			self::notify_needs_attention( $order->get_id(), 'retries_exhausted', $error_message );
 		}
+		return true;
 	}
 
 	/**
@@ -629,7 +789,7 @@ class Kunaki_Order_Fulfillment {
 	 * status sync that found the order, and the orders after it.
 	 *
 	 * @param int    $order_id Order ID.
-	 * @param string $reason   'retries_exhausted', 'permanent_failure' or 'declined'.
+	 * @param string $reason   'retries_exhausted', 'permanent_failure', 'declined' or 'interrupted_send'.
 	 * @param string $message  The error, or for 'declined' the Kunaki order ID.
 	 */
 	public static function notify_needs_attention( $order_id, $reason, $message ) {
@@ -638,7 +798,7 @@ class Kunaki_Order_Fulfillment {
 			 * Fires when an order needs a person before it can be fulfilled.
 			 *
 			 * @param int    $order_id Order ID.
-			 * @param string $reason   'retries_exhausted', 'permanent_failure' or 'declined'.
+			 * @param string $reason   'retries_exhausted', 'permanent_failure', 'declined' or 'interrupted_send'.
 			 * @param string $message  The error, or for 'declined' the Kunaki order ID.
 			 */
 			do_action( 'kunaki_wc_order_needs_attention', $order_id, $reason, $message );
@@ -742,11 +902,13 @@ class Kunaki_Order_Fulfillment {
 		// dies first (a worker the host kills, a fatal error, a restart), that
 		// is what is left: listed on the Failures page, and not sent again
 		// automatically, because Kunaki may already have received it. Every
-		// recorded result replaces this.
+		// recorded result replaces this. Automatic sends record themselves in
+		// a _kunaki_sending_ row instead (handle_order_processing()); this hold
+		// is Retry's record, so none is written for it.
 		$order->update_meta_data( self::META_FULFILLMENT_EXHAUSTED, 'yes' );
 		$order->update_meta_data( self::META_FULFILLMENT_LAST_ERROR, sprintf(
 			/* translators: %s: date and time the Retry was started, in the site's timezone */
-			__( 'A Retry of this order was started at %s and has not recorded a result. If that was more than a few minutes ago, the Retry was interrupted and it is not known whether Kunaki received the order: check your Kunaki account for it before you retry, or it may be sent twice.', 'kunaki-woocommerce' ),
+			__( "A Retry of this order was started at %s and has not recorded a result. If that was more than a few minutes ago, the Retry was interrupted and it is not known whether Kunaki received the order. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Complete this order by hand; its tracking won't sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' ),
 			wp_date( 'Y-m-d H:i' )
 		) );
 		$order->update_meta_data( self::META_FULFILLMENT_FAILED, gmdate( 'c' ) );
@@ -790,7 +952,7 @@ class Kunaki_Order_Fulfillment {
 			}
 		}
 
-		$this->handle_order_processing( $order_id, $order );
+		$this->handle_order_processing( $order_id, $order, true );
 
 		// Re-fetch to check result.
 		$order = wc_get_order( $order_id );
@@ -881,6 +1043,80 @@ class Kunaki_Order_Fulfillment {
 	}
 
 	/**
+	 * Hold the orders whose automatic send died while it waited for Kunaki.
+	 *
+	 * Their send record outlived the send. The batch below would reach only the
+	 * retrying ones, and handle_order_processing() holds those too when it
+	 * meets the record; a new order with no failure meta would never be looked
+	 * at again. So every record is checked here, whatever the order's status:
+	 * one that isn't processing is held as well, so it says what happened if
+	 * it is reopened (the alert only reports processing orders).
+	 *
+	 * This never sends. It takes the order's lock itself instead of calling
+	 * handle_order_processing(): a sender that finished between the read below
+	 * and the lock would leave a retrying order that the call would then send,
+	 * outside the backoff and the circuit breaker.
+	 */
+	private function recover_interrupted_sends() {
+		global $wpdb;
+		$rows = $wpdb->get_results( $wpdb->prepare(
+			"SELECT option_name, option_value FROM {$wpdb->options} WHERE option_name LIKE %s",
+			$wpdb->esc_like( self::SENDING_MARKER_PREFIX ) . '%'
+		) );
+
+		if ( empty( $rows ) ) {
+			return;
+		}
+
+		foreach ( $rows as $row ) {
+			$order_id = (int) substr( $row->option_name, strlen( self::SENDING_MARKER_PREFIX ) );
+			if ( ! wc_get_order( $order_id ) ) {
+				$wpdb->delete( $wpdb->options, array( 'option_name' => $row->option_name ) );
+				continue;
+			}
+
+			// A live sender holds the lock until it has deleted its record.
+			if ( ! self::acquire_lock( $order_id ) ) {
+				continue;
+			}
+
+			try {
+				// Both read again under the lock: the send may have ended since.
+				$started = $wpdb->get_var( $wpdb->prepare(
+					"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+					$row->option_name
+				) );
+				$order   = self::read_order_from_db( $order_id );
+				if ( ! $started || ! $order ) {
+					continue;
+				}
+				if ( 'yes' === $order->get_meta( self::META_KUNAKI_SUBMITTED ) ) {
+					$wpdb->delete( $wpdb->options, array( 'option_name' => $row->option_name ) );
+					continue;
+				}
+				// Kunaki accepted the order and its durable marker was written,
+				// but the record wasn't deleted after it. Sent, not held: the
+				// marker has its Kunaki ID. If the order can't be saved, both
+				// rows stay, and the next run or send restores it.
+				$kunaki_order_id = $wpdb->get_var( $wpdb->prepare(
+					"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+					'_kunaki_submitted_' . $order_id
+				) );
+				if ( $kunaki_order_id ) {
+					$this->restore_submitted_marker( $order, $kunaki_order_id );
+					continue;
+				}
+				Kunaki_Logger::error( 'A send of this order died while it waited for Kunaki. Holding it.', array( 'order_id' => $order_id, 'started' => $started ) );
+				$this->hold_interrupted_send( $order, (int) $started );
+			} catch ( \Throwable $e ) {
+				Kunaki_Logger::error( 'Could not hold an order whose send died.', array( 'order_id' => $order_id, 'error' => $e->getMessage() ) );
+			} finally {
+				$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_lock_' . $order_id ) );
+			}
+		}
+	}
+
+	/**
 	 * Cron handler: retry orders that failed submission and haven't exceeded max retries.
 	 */
 	public function retry_failed_orders() {
@@ -890,6 +1126,10 @@ class Kunaki_Order_Fulfillment {
 
 		// Recover any orders orphaned by a save_meta_data() failure in record_failure().
 		$this->recover_orphaned_failures();
+
+		// Hold orders whose send died while it waited for Kunaki. Before the
+		// credentials check: it asks Kunaki nothing.
+		$this->recover_interrupted_sends();
 
 		// Bail if credentials are known-bad — retrying would just burn time.
 		if ( 'yes' === get_option( 'kunaki_wc_decrypt_failed' ) ) {

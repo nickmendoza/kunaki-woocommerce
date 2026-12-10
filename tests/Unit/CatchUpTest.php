@@ -888,6 +888,8 @@ class CatchUpTest extends KunakiTestCase {
 			'durable submitted marker' => array( array( 'row' => '_kunaki_submitted_100' ) ),
 			'durable failed marker'    => array( array( 'row' => '_kunaki_failed_100' ) ),
 			'submission lock held'     => array( array( 'row' => '_kunaki_lock_100' ) ),
+			// A send that died while it waited for Kunaki: the retry cron holds it, so it isn't a missed order.
+			'send record'              => array( array( 'row' => '_kunaki_sending_100' ) ),
 			'submission queued'        => array( array( 'queued' => true ) ),
 		);
 		$meta_keys = array(
