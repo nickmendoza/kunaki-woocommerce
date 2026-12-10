@@ -30,7 +30,8 @@ class Kunaki_Alerts {
 	const REASON_RETRIES_EXHAUSTED = 'retries_exhausted';
 	const REASON_PERMANENT_FAILURE = 'permanent_failure';
 	const REASON_DECLINED          = 'declined';
-	// A send died while it waited for Kunaki, so it isn't known whether Kunaki has the order.
+	// It isn't known whether Kunaki has the order: a send died while it waited
+	// for Kunaki, or Kunaki answered success without an order ID.
 	const REASON_INTERRUPTED       = 'interrupted_send';
 
 	// One outage alert per outage, however often the circuit flaps. This row is
@@ -548,7 +549,7 @@ class Kunaki_Alerts {
 				$title  = sprintf( /* translators: %s: order number */ __( 'Check Kunaki for order #%s', 'kunaki-woocommerce' ), $number );
 				$body   = sprintf(
 					/* translators: 1: order number, 2: order URL */
-					__( "Order #%1\$s was being sent to Kunaki when the send stopped, before Kunaki's answer was recorded. It is not known whether Kunaki received it, so it won't be sent again automatically.\n\nCheck your Kunaki account for this order.\n- If Kunaki has it, don't retry: it would be made and billed twice. Complete the order by hand. Its tracking won't sync.\n- If Kunaki doesn't have it, retry from the order page.\n\nOrder: %2\$s", 'kunaki-woocommerce' ),
+					__( "Order #%1\$s was sent to Kunaki, but no Kunaki order ID was recorded for it: the send stopped before Kunaki's answer was recorded, or Kunaki answered without one. It is not known whether Kunaki received it, so it won't be sent again automatically.\n\nCheck your Kunaki account for this order.\n- If Kunaki has it, don't retry: it would be made and billed twice. Complete the order by hand. Its tracking won't sync.\n- If Kunaki doesn't have it, retry from the order page.\n\nOrder: %2\$s", 'kunaki-woocommerce' ),
 					$number,
 					$url
 				);

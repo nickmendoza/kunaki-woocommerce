@@ -400,13 +400,17 @@ class Kunaki_Order_Fulfillment {
 			return;
 		}
 
+		// Kunaki answered success, so it has most likely made the order, but
+		// there is no ID to look it up by. Sent again, it could be made and
+		// billed twice: held instead, like a send that died. The hold deletes
+		// the send's record once it is saved; if it isn't, the record stays and
+		// the next process to meet it holds the order then.
 		if ( '' === $result ) {
-			Kunaki_Logger::error( 'Kunaki returned success but no Order ID.', array( 'order_id' => $order_id ) );
-			$this->record_failure(
+			Kunaki_Logger::error( 'Kunaki returned success but no Order ID. Holding it.', array( 'order_id' => $order_id ) );
+			$this->hold_send_of_unknown_outcome(
 				$order,
-				__( 'API returned success but no Order ID.', 'kunaki-woocommerce' )
+				__( "Kunaki answered that it accepted this order but sent no Kunaki order ID, so it is not known whether Kunaki has it. It won't be sent again automatically. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Complete this order by hand; its tracking won't sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' )
 			);
-			$outcome_saved = true;
 			return;
 		}
 
@@ -551,11 +555,28 @@ class Kunaki_Order_Fulfillment {
 	 * @param int      $started When the send started (Unix time).
 	 */
 	private function hold_interrupted_send( $order, $started ) {
-		$message = sprintf(
-			/* translators: %s: date and time the send started, in the site's timezone */
-			__( "An automatic send of this order to Kunaki started at %s and stopped before Kunaki's answer was recorded, so it is not known whether Kunaki received it. It won't be sent again automatically. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Complete this order by hand; its tracking won't sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' ),
-			wp_date( 'Y-m-d H:i', $started )
+		$this->hold_send_of_unknown_outcome(
+			$order,
+			sprintf(
+				/* translators: %s: date and time the send started, in the site's timezone */
+				__( "An automatic send of this order to Kunaki started at %s and stopped before Kunaki's answer was recorded, so it is not known whether Kunaki received it. It won't be sent again automatically. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Complete this order by hand; its tracking won't sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' ),
+				wp_date( 'Y-m-d H:i', $started )
+			)
 		);
+	}
+
+	/**
+	 * Hold an order that Kunaki may or may not have, and alert.
+	 *
+	 * Called under the order's lock: for a send that died while it waited for
+	 * Kunaki, and for a success answer that came without an order ID. The
+	 * send's record is only deleted once the hold is saved: if it isn't, the
+	 * next process to meet the record holds the order again, and alerts then.
+	 *
+	 * @param WC_Order $order   WooCommerce order.
+	 * @param string   $message The order's message: what happened, and what to check.
+	 */
+	private function hold_send_of_unknown_outcome( $order, $message ) {
 		if ( ! $this->record_failure( $order, $message, '', true, false ) ) {
 			return;
 		}

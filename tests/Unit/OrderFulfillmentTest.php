@@ -381,31 +381,6 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->fulfillment->handle_order_processing( 100, $order );
 	}
 
-	public function test_empty_order_id_from_api() {
-		$order = $this->create_full_order_mock( 'PXZZ111111' );
-
-		Functions\expect( 'wp_remote_post' )->once()
-			->andReturn( array( 'body' => '<Response><ErrorCode>0</ErrorCode><OrderId></OrderId></Response>' ) );
-		Functions\expect( 'wp_remote_retrieve_response_code' )->andReturn( 200 );
-		Functions\expect( 'wp_remote_retrieve_body' )->andReturn(
-			'<Response><ErrorCode>0</ErrorCode><OrderId></OrderId></Response>'
-		);
-		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
-
-		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
-		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_error', Mockery::type( 'string' ) )->once();
-		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_failed_at', Mockery::type( 'string' ) )->once();
-		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_attempts', 1 )->once();
-		// A retryable failure clears any held state: the order is retrying.
-		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_exhausted' )->once();
-		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_fulfillment_last_error' )->once();
-		$order->shouldReceive( 'save_meta_data' )->once();
-		$order->shouldReceive( 'add_order_note' )
-			->once()->with( Mockery::pattern( '/no Order ID/' ), false );
-
-		$this->fulfillment->handle_order_processing( 100, $order );
-	}
-
 	public function test_submission_uses_variation_kunaki_id() {
 		$item = Mockery::mock( 'WC_Order_Item_Product' );
 		$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
@@ -1904,7 +1879,6 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		return array(
 			'Kunaki unreachable' => array( new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' ) ),
 			'Kunaki refuses it'  => array( '<Response><ErrorCode>500</ErrorCode><ErrorText>Invalid product</ErrorText></Response>' ),
-			'no order ID'        => array( '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText></Response>' ),
 		);
 	}
 
@@ -2017,6 +1991,58 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		// Kept, so the next process to meet it holds the order again, and alerts then.
 		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
 		$this->assertStringStartsWith( '[kunaki-permanent] [kunaki-no-alert] ', $db->rows['_kunaki_failed_100'] );
+	}
+
+	/**
+	 * Kunaki answered success, so it has most likely made the order, but there
+	 * is no ID to look it up by. Retried, it could be made and billed twice.
+	 *
+	 * @dataProvider automatic_send_and_retry
+	 */
+	public function test_a_success_answer_without_an_order_id_holds_the_order( $hold_saved, $answer ) {
+		$meta               = new \ArrayObject( array( '_kunaki_fulfillment_error' => 'Kunaki was unreachable.', '_kunaki_fulfillment_attempts' => 1 ) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array(), $answer );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->once()->with( 100, 'interrupted_send', Mockery::pattern( '/sent no Kunaki order ID/' ) );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never()->with( 100, 'permanent_failure', Mockery::any() );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never()->with( 100, 'retries_exhausted', Mockery::any() );
+
+		$this->fulfillment->handle_order_processing( 100, $order, $hold_saved );
+
+		$this->assertSame( array( 'request' ), array_values( array_filter( $db->log, function ( $event ) {
+			return 'request' === $event;
+		} ) ) );
+		$this->assertSame( 'yes', $meta['_kunaki_fulfillment_exhausted'] );
+		$this->assertStringContainsString( 'sent no Kunaki order ID', $meta['_kunaki_fulfillment_last_error'] );
+		$this->assertStringContainsString( "If Kunaki has the order, don't retry", $meta['_kunaki_fulfillment_last_error'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_error', $meta, 'Not retrying: the retry cron would send it again.' );
+		$this->assertSame( 1, $meta['_kunaki_fulfillment_attempts'], 'A hold uses no attempt.' );
+		$this->assertArrayNotHasKey( '_kunaki_submitted', $meta );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function automatic_send_and_retry() {
+		$no_id    = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText></Response>';
+		$empty_id = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId></OrderId></Response>';
+		return array(
+			'automatic send, no OrderId'    => array( false, $no_id ),
+			'automatic send, empty OrderId' => array( false, $empty_id ),
+			'Retry, no OrderId'             => array( true, $no_id ),
+		);
+	}
+
+	public function test_a_success_answer_without_an_order_id_keeps_the_send_record_when_the_hold_cannot_be_saved() {
+		$meta                   = new \ArrayObject();
+		list( $order, $db )     = $this->ready_to_send( $meta, array(), '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText></Response>' );
+		$this->meta_save_throws = true;
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertContains( 'request', $db->log );
+		// Kept, so the next process to meet it holds the order instead of sending it, and alerts then.
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
 	}
 
 	public function test_retry_writes_no_send_record_of_its_own() {

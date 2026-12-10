@@ -622,8 +622,15 @@ case 'send_killed':
  t('send killed: an order cancelled after its send died is held, with no alert and no send record left', false===strpos($k,'not killed') && 'yes'===$o->get_meta('_kunaki_fulfillment_exhausted') && false!==strpos(Kunaki_Order_Fulfillment::get_failure_message($o),"stopped before Kunaki's answer was recorded") && !$GLOBALS['mails'] && 0===$send_rows(), [$k,$why($g),$send_rows()]);
  $before=$sent(); $r=$retry($made['D']);
  t('send killed: once held, Retry sends the order and it leaves the list', true===$r && 1===$sent()-$before && !$listed($made['D']), [$r,$why($made['D'])]);
+ // Kunaki answers success with no order ID: it has most likely made the order, and there is no ID to look it up by. Held
+ // straight away, with the same alert, and nothing sends it again. The queued submission runs in this process.
+ $GLOBALS['mails']=[]; $before=$sent(); update_option('mock_kunaki_mode','no_id');
+ $h=mk($ids['disc'],0,'processing'); $uncache(); ActionScheduler::runner()->process_action($job($h),'stage'); $run_alerts();
+ $o=$fresh($h); $held=$listed($h) && 'exhausted'===Kunaki_Order_Fulfillment::get_failure_state($o) && false!==strpos(Kunaki_Order_Fulfillment::get_failure_message($o),'sent no Kunaki order ID');
+ update_option('mock_kunaki_mode','ok'); $cron(); $run_alerts();
+ t('no order ID: a success answer without one holds the order at once, with one alert, and nothing sends it again', 1===$sent()-$before && $held && $alerted($h) && 0===$send_rows(), [$held,$why($h),$send_rows()]);
  t('send killed: no send record is left behind', 0===$send_rows(), $send_rows());
- foreach(array_merge(array_values($made),[$e,$f]) as $x) $fresh($x)->update_status('cancelled');
+ foreach(array_merge(array_values($made),[$e,$f,$h]) as $x) $fresh($x)->update_status('cancelled');
  foreach($was as $opt=>$v){ if(false===$v) delete_option($opt); else update_option($opt,$v); }
  if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
  break;

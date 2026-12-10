@@ -451,6 +451,8 @@ class AlertsTest extends KunakiTestCase {
 		$this->assertCount( 1, $this->mails );
 		$this->assertSame( '[Test Store] Check Kunaki for order #1042', $this->mails[0]['subject'] );
 		$body = $this->mails[0]['body'];
+		// One reason covers both ways the outcome is unknown, so the alert names both.
+		$this->assertStringContainsString( "no Kunaki order ID was recorded for it: the send stopped before Kunaki's answer was recorded, or Kunaki answered without one.", $body );
 		$this->assertStringContainsString( "It is not known whether Kunaki received it, so it won't be sent again automatically.", $body );
 		$this->assertStringContainsString( "If Kunaki has it, don't retry: it would be made and billed twice.", $body );
 		$this->assertStringContainsString( "If Kunaki doesn't have it, retry from the order page.", $body );
