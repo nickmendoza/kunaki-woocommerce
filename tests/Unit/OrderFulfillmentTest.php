@@ -98,6 +98,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 				return '';
 			} );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' );
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_error', 'Unexpected' )->once();
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
 		// A retryable failure clears any held state: the order is retrying.
@@ -106,10 +107,62 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'save_meta_data' )->once();
 		$order->shouldReceive( 'add_order_note' )->once();
 
+		// It threw before the send was recorded: no record.
+		$this->mock_wpdb_send_rows();
 		Functions\expect( 'wc_get_order' )->with( 100 )->andReturn( $order );
 		Functions\expect( 'get_option' )->zeroOrMoreTimes()->andReturn( 'no' );
 
 		$this->fulfillment->run_queued_submission( 100 );
+		$this->assertContains( 100, $this->cleaned_posts, 'The order is read past the cache before the failure is recorded.' );
+	}
+
+	public function test_queued_submission_that_threw_after_its_send_was_recorded_leaves_the_order_to_the_retry_cron() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		Functions\when( 'wp_remote_post' )->alias( function () use ( $db ) {
+			$db->log[] = 'request';
+			throw new \RuntimeException( 'A filter on the request blew up.' );
+		} );
+
+		$this->fulfillment->run_queued_submission( 100 );
+
+		// Not made retrying: whether Kunaki got the order is unknown.
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_error', $meta );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_attempts', $meta );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+
+		// The next retry cron run holds it, and sends nothing.
+		Functions\when( 'wc_get_orders' )->justReturn( array() );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->once()->with( 100, 'interrupted_send', Mockery::type( 'string' ) );
+
+		$this->fulfillment->retry_failed_orders();
+
+		$this->assert_held_as_interrupted( $meta );
+		$this->assertSame( 1, count( array_keys( $db->log, 'request', true ) ) );
+		$this->assertSame( array(), $db->rows );
+	}
+
+	public function test_queued_submission_that_threw_does_not_undo_a_hold_the_retry_cron_made_first() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		// The retry cron holds the order between this send's lock release and
+		// its catch: the hold is saved, then the record deleted. Done here, just
+		// before the throw, it leaves the catch the same state to read.
+		Functions\when( 'wp_remote_post' )->alias( function () use ( $db, $meta ) {
+			$meta['_kunaki_fulfillment_exhausted']  = 'yes';
+			$meta['_kunaki_fulfillment_last_error'] = "An automatic send of this order to Kunaki started at 2026-12-01 14:02 and stopped before Kunaki's answer was recorded.";
+			unset( $db->rows['_kunaki_sending_100'] );
+			throw new \RuntimeException( 'A filter on the request blew up.' );
+		} );
+
+		$this->fulfillment->run_queued_submission( 100 );
+
+		// Still held: made retrying, the retry cron would send it again.
+		$this->assertSame( 'yes', isset( $meta['_kunaki_fulfillment_exhausted'] ) ? $meta['_kunaki_fulfillment_exhausted'] : '' );
+		$this->assertStringContainsString( 'stopped before', $meta['_kunaki_fulfillment_last_error'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_error', $meta );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_attempts', $meta );
 	}
 
 	public function test_queued_submission_skips_order_no_longer_processing() {
@@ -1901,10 +1954,23 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->save_throws      = true;
 		$this->meta_save_throws = true;
 
+		$logs   = new \ArrayObject();
+		$logger = Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing();
+		$logger->shouldReceive( 'log' )->andReturnUsing( function ( $level, $message ) use ( $logs ) {
+			$logs[] = json_decode( $message, true );
+		} );
+		Functions\when( 'wc_get_logger' )->justReturn( $logger );
+
 		$this->fulfillment->handle_order_processing( 100, $order );
 
 		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows, 'Kunaki has the order: once the lock expires, it is held, not sent again.' );
 		$this->assertArrayHasKey( '_kunaki_lock_100', $db->rows );
+		// The log is the only place left with the Kunaki order ID the admin looks up.
+		$catastrophic = array_values( array_filter( $logs->getArrayCopy(), function ( $entry ) {
+			return 0 === strpos( (string) $entry['message'], 'CATASTROPHIC' );
+		} ) );
+		$this->assertCount( 1, $catastrophic );
+		$this->assertSame( 'KUN777', $catastrophic[0]['kunaki_order_id'] );
 	}
 
 	public function test_send_record_stays_when_the_request_throws() {
@@ -2061,6 +2127,41 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			// A live sender's lock: it deletes its own record once its result is saved.
 			'the order is being sent right now' => array( true, array(), $record + array( '_kunaki_lock_100' => (string) ( time() + 300 ) ), true ),
 		);
+	}
+
+	public function test_retry_cron_marks_sent_an_order_whose_send_left_its_durable_submitted_marker() {
+		$meta  = new \ArrayObject( array( '_kunaki_fulfillment_error' => 'Kunaki was unreachable.', '_kunaki_fulfillment_attempts' => 1 ) );
+		$notes = new \ArrayObject();
+		$order = $this->create_waiting_order( $meta, $notes );
+		// Kunaki accepted the order and the marker was written, but deleting
+		// the send's record failed after it.
+		$db = $this->ready_for_recovery( $order, array( '_kunaki_sending_100' => (string) ( time() - 600 ), '_kunaki_submitted_100' => 'KUN555' ) );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->retry_failed_orders();
+
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertSame( 'KUN555', $meta['_kunaki_order_id'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $meta );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_error', $meta );
+		$this->assertStringContainsString( 'KUN555 (recovered from fallback marker)', $notes[0] );
+		$this->assertSame( array(), $db->rows, 'The marker, the record and the lock are all gone.' );
+	}
+
+	public function test_retry_cron_keeps_both_rows_when_the_order_from_a_durable_submitted_marker_cannot_be_saved() {
+		$meta              = new \ArrayObject();
+		$order             = $this->create_waiting_order( $meta, new \ArrayObject() );
+		$db                = $this->ready_for_recovery( $order, array( '_kunaki_sending_100' => (string) ( time() - 600 ), '_kunaki_submitted_100' => 'KUN555' ) );
+		$this->save_throws = true;
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->retry_failed_orders();
+
+		// Not held either: the next run, or any send of the order, restores it.
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $meta );
+		$this->assertSame( 'KUN555', $db->rows['_kunaki_submitted_100'] );
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
 	}
 
 	public function test_retry_cron_leaves_an_order_whose_sender_finished_before_the_lock_was_taken() {
