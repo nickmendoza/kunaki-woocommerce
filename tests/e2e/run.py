@@ -148,6 +148,15 @@ def rest_api():
         if PW in get(p)[1]: leaks.append(p)
     t('the saved password is in no answer from any of them',not leaks,leaks)
     c,body=get('/wc/v3/settings/kunaki',auth=False); t('without a key the settings are refused',c==401 and PW not in body,(c,body[:120]))
+    # Off the list, the password can't be set there either. A key that may write changes another setting, and gets "not found" for this one.
+    rw=wp('eval','global $wpdb; $ck="ck_".wc_rand_hash(); $cs="cs_".wc_rand_hash(); $wpdb->insert($wpdb->prefix."woocommerce_api_keys",["user_id"=>1,"description"=>"e2e read-write","permissions"=>"read_write","consumer_key"=>wc_api_hash($ck),"consumer_secret"=>$cs,"truncated_key"=>substr($ck,-7)]); echo "$ck:$cs";')
+    def put(p,d):
+        h={'X-Forwarded-Proto':'https','Content-Type':'application/json','Authorization':'Basic '+base64.b64encode(rw.encode()).decode()}
+        try: r=o.open(urllib.request.Request(B+'/wp-json'+p,method='PUT',data=json.dumps(d).encode(),headers=h),timeout=60); return r.status,r.read().decode()
+        except urllib.error.HTTPError as e: return e.code,e.read().decode()
+    c,body=put('/wc/v3/settings/kunaki/kunaki_wc_max_retries',{'value':'3'}); t('a key that may write can change another Kunaki setting',c==200,(c,body[:200]))
+    c,body=put('/wc/v3/settings/kunaki/kunaki_wc_password',{'value':'Changed-Over-REST'}); t('but the password is not found there to change',c==404,(c,body[:200]))
+    t('and the saved password is as it was',wp('eval','echo get_option("kunaki_wc_password");')==PW,wp('eval','echo get_option("kunaki_wc_password");'))
 def page(p):
     # A page as the admin that admin() logged in: its status and its HTML. An error page is handed back, not raised.
     try: r=urllib.request.urlopen(B+p,timeout=60); return r.status,r.read().decode()
