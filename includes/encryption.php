@@ -41,6 +41,15 @@ if ( ! function_exists( 'kunaki_wc_encrypt_password' ) ) {
 			return $value;
 		}
 
+		// Shaped like an encrypted value, not opened by this site's key, and not
+		// what is stored. Someone may have typed a long password. Or it is a
+		// value exported from another site, or from before a change of salts,
+		// and Kunaki will turn it away. Nothing here can tell the two apart, so
+		// it is saved as a new password either way, and the log says so.
+		if ( false === $opened && function_exists( 'wc_get_logger' ) ) {
+			wc_get_logger()->warning( 'The Kunaki password that was saved looks like an encrypted value that this site can\'t read. It was saved as a new password. If it was copied from another site or from a backup, Kunaki will reject it: enter the password again in the Kunaki settings.', array( 'source' => 'kunaki-woocommerce' ) );
+		}
+
 		$key = hash( 'sha256', wp_salt( 'auth' ), true );
 		$iv  = openssl_random_pseudo_bytes( 12 ); // GCM uses 12-byte nonce.
 		$tag = '';
