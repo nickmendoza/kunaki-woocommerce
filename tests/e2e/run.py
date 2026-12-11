@@ -235,7 +235,12 @@ def uninstall():
     t('opt-in uninstall removes the record of the last long break',gap()=='',gap())
     t('opt-in option itself removed',wp('option','get','kunaki_wc_delete_data_on_uninstall')=='')
 for mode in ['disable','enable']:
-    print(f'\n========== hpos {mode}'); print(wp('wc','hpos','sync')[:80] if mode=='enable' else '', wp('wc','hpos',mode,'--ignore-plugin-compatibility')[-90:]); wp('option','update','mock_kunaki_mode','ok'); clear()
+    # Sync first: disable refuses while orders are pending sync. Only enable takes --ignore-plugin-compatibility;
+    # disable rejects it as an unknown parameter and leaves the site on HPOS.
+    print(f'\n========== hpos {mode}'); print(wp('wc','hpos','sync')[:80], wp('wc','hpos',mode,*(['--ignore-plugin-compatibility'] if mode=='enable' else []))[-90:])
+    want='hpos' if mode=='enable' else 'legacy'; got=wp('eval','echo \\Automattic\\WooCommerce\\Utilities\\OrderUtil::custom_orders_table_usage_is_enabled()?"hpos":"legacy";')
+    t(f'order storage switched to {want}',got==want,got)
+    wp('option','update','mock_kunaki_mode','ok'); clear()
     scen('queue'); scen('variation'); scen('sync'); scen('queries')
     oid=checkout_flow()
     if oid:
