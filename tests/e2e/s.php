@@ -484,8 +484,16 @@ case 'catchup2':
  delete_option('mock_kunaki_log'); $r=$f->prepare_for_retry($c['g']);
  t('catch-up: first Retry on an older failure sends nothing and explains', is_wp_error($r) && false!==strpos($r->get_error_message(),'cheapest') && !$log() && ''===$m($c['g'],'_kunaki_submitted') && 'yes'===$m($c['g'],'_kunaki_needs_shipping'), [$r,$log()]);
  $r=$f->prepare_for_retry($c['g']); t('catch-up: second Retry sends it', true===$r && 'yes'===$m($c['g'],'_kunaki_submitted'), $r);
+ // This Retry gets markup in Kunaki's name and delivery time for the option. Its note is read as the order screen prints it,
+ // through WooCommerce's own view of an order's notes, which leaves links and images in.
+ $rate=['name'=>'USPS First Class Mail<img src=x onerror=alert(1)>','time'=>'2-5 business days <a href="https://evil.example/pay">confirm your card</a>']; update_option('mock_kunaki_rate',$rate);
  $r=$f->prepare_for_retry($c['f']); t('catch-up: the order whose lookup failed is sent by a later Retry', true===$r && 'yes'===$m($c['f'],'_kunaki_submitted'), $r);
- delete_option('mock_kunaki_two_rates');
+ delete_option('mock_kunaki_rate'); delete_option('mock_kunaki_two_rates');
+ $screen=(function($id){ $notes=wc_get_order_notes(['order_id'=>$id]); ob_start(); include WC()->plugin_path().'/includes/admin/meta-boxes/views/html-order-notes.php'; return ob_get_clean(); })($c['f']);
+ $shown=preg_match('#<p>\s*No Kunaki shipping option.*?</p>#s',$screen,$mm)?trim(preg_replace('/\s+/',' ',$mm[0])):'(the note is not on the order screen)';
+ echo "NOTE [order screen] $shown\n";
+ t('catch-up: the order screen shows Kunaki\'s name for the option and its delivery time as text, with no image or link from them', false!==strpos($shown,'USPS First Class Mail') && false!==strpos($shown,'confirm your card') && false===strpos($shown,'<img') && false===strpos($shown,'<a '), $shown);
+ t('catch-up: the name is kept on the order exactly as Kunaki sent it, to be sent back with the order', $rate['name']===$m($c['f'],'_kunaki_chosen_shipping'), $m($c['f'],'_kunaki_chosen_shipping'));
  // The order that was held after waiting through the break is sent by a click, like any other held order.
  delete_option('mock_kunaki_log'); $r=$f->prepare_for_retry($c['m']);
  t('catch-up: Retry sends the order that was held after waiting', true===$r && 'yes'===$m($c['m'],'_kunaki_submitted') && 1===count($log()) && !log_has('<ShippingOptions'), [$r,$log()]);
