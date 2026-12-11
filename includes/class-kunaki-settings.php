@@ -14,6 +14,35 @@ class Kunaki_Settings extends WC_Settings_Page {
 
 		add_filter( 'woocommerce_admin_settings_sanitize_option_kunaki_wc_password', array( $this, 'keep_password_when_blank' ) );
 		add_filter( 'woocommerce_admin_settings_sanitize_option_kunaki_wc_alert_slack_webhook', array( $this, 'note_refused_slack_url' ) );
+		// Last, after WooCommerce has filled the list at priority 10.
+		add_filter( 'woocommerce_settings-' . $this->id, array( $this, 'keep_password_out_of_rest_api' ), PHP_INT_MAX );
+	}
+
+	/**
+	 * Leave the password out of the settings WooCommerce offers through its REST API.
+	 *
+	 * WooCommerce registers every field of a settings page there, and answers
+	 * with each option's saved value read from the database. The blank 'value'
+	 * on the field below only covers the settings screen. Left on the list, the
+	 * decrypted password is returned to anyone who may manage WooCommerce and
+	 * to any API key of theirs, a read-only key included, from
+	 * /wc/v3/settings/kunaki (and /wc/v2 and /wc-analytics).
+	 *
+	 * Taken off the list, it can't be set there either. The settings screen
+	 * and `wp option update kunaki_wc_password` still set it.
+	 *
+	 * @param mixed $settings The page's settings as WooCommerce registered them.
+	 * @return mixed
+	 */
+	public function keep_password_out_of_rest_api( $settings ) {
+		if ( ! is_array( $settings ) ) {
+			return $settings;
+		}
+
+		// Re-indexed: the controller returns this as a JSON list.
+		return array_values( array_filter( $settings, function ( $setting ) {
+			return ! is_array( $setting ) || 'kunaki_wc_password' !== ( $setting['id'] ?? '' );
+		} ) );
 	}
 
 	/**

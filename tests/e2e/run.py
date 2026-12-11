@@ -1,4 +1,4 @@
-import html,json,re,subprocess,sys,urllib.parse,urllib.request,http.cookiejar,time,concurrent.futures as cf
+import base64,html,json,re,subprocess,sys,urllib.parse,urllib.request,http.cookiejar,time,concurrent.futures as cf
 B='http://127.0.0.1:18088'; R=[]
 def wp(*a,env=None):
     cmd=['docker','exec','-e','WORDPRESS_DEBUG=1']+sum([['-e',f'{k}={v}'] for k,v in (env or {}).items()],[])+['-i','kunakistaging-cli-1','wp']+list(a)
@@ -119,6 +119,35 @@ def admin():
     h=save({**ON,'kunaki_wc_alert_slack_webhook':'https://hooks.slack.com/services/T0/B0/X0'})
     t('valid Slack URL saves with no warning',REFUSED not in h and MISSING not in h and hook()=='https://hooks.slack.com/services/T0/B0/X0',hook())
     h=save({'kunaki_wc_alert_slack_enabled':'1','kunaki_wc_alert_slack_webhook':''}); t('no Slack warning while alerts are off',REFUSED not in h and MISSING not in h and hook()=='',hook())
+def rest_api():
+    # WooCommerce lists every settings page in its REST API, with each option's saved value. Asked for here the way a
+    # connected service would: over HTTP, with a read-only API key that belongs to a Shop Manager.
+    print('--- REST API: the saved Kunaki password is not offered')
+    PW='S3cret-Stage-Pw!'; t('the password is saved before the REST checks',wp('eval','echo get_option("kunaki_wc_password");')==PW)
+    key=wp('eval','global $wpdb; $u=username_exists("e2emanager"); if(!$u) $u=wp_insert_user(["user_login"=>"e2emanager","user_pass"=>wp_generate_password(),"user_email"=>"manager@example.test","role"=>"shop_manager"]); $ck="ck_".wc_rand_hash(); $cs="cs_".wc_rand_hash(); $wpdb->insert($wpdb->prefix."woocommerce_api_keys",["user_id"=>$u,"description"=>"e2e read-only","permissions"=>"read","consumer_key"=>wc_api_hash($ck),"consumer_secret"=>$cs,"truncated_key"=>substr($ck,-7)]); echo "$ck:$cs";')
+    o=urllib.request.build_opener() # No cookies: the logged-in admin must not be who answers.
+    def get(p,auth=True):
+        # WooCommerce only takes an API key this way over HTTPS, and the image's wp-config.php goes by this header.
+        h={'X-Forwarded-Proto':'https'}
+        if auth: h['Authorization']='Basic '+base64.b64encode(key.encode()).decode()
+        try: r=o.open(urllib.request.Request(B+'/wp-json'+p,headers=h),timeout=60); return r.status,r.read().decode()
+        except urllib.error.HTTPError as e: return e.code,e.read().decode()
+    # So that a 404 below can only mean "not offered", not "key not accepted".
+    c,body=get('/wc/v3/settings/general'); t('the read-only key is accepted: WooCommerce\'s own settings are listed',c==200 and 'woocommerce_default_country' in body,(c,body[:200]))
+    for v in ('v3','v2'):
+        c,body=get(f'/wc/{v}/settings/kunaki'); L=json.loads(body) if c==200 else []; got=[x.get('id') for x in L] if isinstance(L,list) else []
+        t(f'{v}: the Kunaki settings are listed, without the password',c==200 and 'kunaki_wc_user_id' in got and 'kunaki_wc_password' not in got,(c,got or body[:200]))
+        t(f'{v}: the saved password is not in that list',PW not in body)
+        c,body=get(f'/wc/{v}/settings/kunaki/kunaki_wc_password'); t(f'{v}: asking for the password setting by name finds nothing',c==404 and PW not in body,(c,body[:200]))
+    # Every route that lists a settings page, in whichever API versions this WooCommerce has.
+    idx=json.loads(o.open(B+'/wp-json/',timeout=60).read()); pats=sorted(r for r in idx.get('routes',{}) if re.search(r'/settings/\(\?P<group',r) and not r.endswith('/batch'))
+    t('the routes that list a settings page were found (v2 and v3 at least)',sum(r.startswith(('/wc/v2/','/wc/v3/')) for r in pats)>=4,pats)
+    leaks=[]
+    for r in pats:
+        p=re.sub(r'\(\?P<group\w*>[^)]*\)','kunaki',r,count=1); p=re.sub(r'\(\?P<\w+>[^)]*\)','kunaki_wc_password',p)
+        if PW in get(p)[1]: leaks.append(p)
+    t('the saved password is in no answer from any of them',not leaks,leaks)
+    c,body=get('/wc/v3/settings/kunaki',auth=False); t('without a key the settings are refused',c==401 and PW not in body,(c,body[:120]))
 def page(p):
     # A page as the admin that admin() logged in: its status and its HTML. An error page is handed back, not raised.
     try: r=urllib.request.urlopen(B+p,timeout=60); return r.status,r.read().decode()
@@ -273,7 +302,7 @@ for mode in ['disable','enable']:
     print('--- an automatic send killed while it waits for Kunaki'); scen('send_killed')
     print('--- a save that fails without throwing'); scen('save_lost')
     update_screen(100 if mode=='disable' else 200)
-admin(); stampede()
+admin(); rest_api(); stampede()
 print('--- update notices from GitHub releases'); scen('updates'); updates_admin(); damaged_library()
 print('--- WP-CLI command on real install'); print(wp('kunaki','sync','--dry-run')[:300]); print(wp('kunaki','sync')[:300])
 print('--- plugin compat'); print(wp('eval','echo wp_json_encode(\\Automattic\\WooCommerce\\Utilities\\FeaturesUtil::get_compatible_plugins_for_feature("cart_checkout_blocks"));'))
