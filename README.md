@@ -154,7 +154,7 @@ Quantities leave out what has been refunded. An order can wait between payment a
 
 ### Cron-Based Status Polling
 
-A WP-Cron event (`kunaki_wc_sync_order_status`) runs on a configurable interval (default: 15 minutes, range: 5--1440). It queries WooCommerce orders in "processing" status that have a stored Kunaki Order ID, skipping those Kunaki has already marked SHIPPED or DECLINED, polls the Kunaki API for each, and handles status transitions: SHIPPED triggers tracking delivery and optional auto-completion, DECLINED moves the order to on-hold, and intermediate statuses (PROCESSING, APPROVED, PENDING) log admin notes.
+A WP-Cron event (`kunaki_wc_sync_order_status`) runs on a configurable interval (default: 15 minutes, range: 5--1440). It queries WooCommerce orders in "processing" status that have a stored Kunaki Order ID, skipping those Kunaki has already marked SHIPPED or DECLINED, polls the Kunaki API for each, and handles status transitions: SHIPPED triggers tracking delivery (see [Text From Kunaki](#text-from-kunaki) for tracking details that aren't a carrier and a code) and optional auto-completion, DECLINED moves the order to on-hold, and intermediate statuses (PROCESSING, APPROVED, PENDING) log admin notes.
 
 ### Resubmitting Declined Orders
 
@@ -289,6 +289,15 @@ Encryption and decryption are applied transparently via `pre_update_option` and 
 - Credentials appear in API payloads only for authenticated operations (order submission and status polling). Shipping rate lookups are unauthenticated.
 - All API request/response logging automatically redacts `<UserId>` and `<Password>` XML elements before writing to the WooCommerce log.
 - The settings page never sends the saved password to the browser. The field is always blank, and submitting it blank keeps the saved password.
+- The saved password is not offered through WooCommerce's REST API either. WooCommerce lists every settings page there (`/wc/v3/settings/kunaki`, and the same under `/wc/v2` and `/wc-analytics`) with each option's saved value, for anyone who may manage WooCommerce and for any API key of theirs, a read-only key included. The plugin takes the password off that list, so it can't be read or set there. Set it on the settings page, or with `wp option update kunaki_wc_password`, which encrypts it the same way.
+
+### Text From Kunaki
+
+What Kunaki's API returns is not trusted to be plain text. Error messages, order IDs, statuses and tracking details have any markup removed as they are read, before they are stored or shown.
+
+Tracking details go into the customer's shipping email only when they are a carrier name and a tracking code: letters, digits, spaces and hyphens, up to 64 characters each. WooCommerce prints a customer note into its email as it is, and makes a link of any web or email address in it. Anything else is left out of the email. The customer is still told the order shipped, the details are kept on the order and shown as text in its Kunaki Fulfillment box, and an order note tells you they were left out.
+
+A shipping option's name and delivery time are kept exactly as Kunaki sent them, because the name is sent back with the order and has to match. WooCommerce removes markup from both where it shows them.
 
 ## Testing Strategy
 
@@ -296,13 +305,13 @@ The test suite runs entirely outside WordPress. No WordPress installation, no da
 
 This isolation strategy means tests execute in seconds, run in CI without infrastructure, and validate plugin logic without conflating it with WordPress behavior.
 
-801 unit tests cover:
+823 unit tests cover:
 
 | Area | What's Validated |
 |------|-----------------|
-| API Client | XML request construction, response parsing, HTTP error handling, HTML-wrapped response extraction, credential injection, the supported-country list and its filter |
+| API Client | XML request construction, response parsing, HTTP error handling, HTML-wrapped response extraction, credential injection, the supported-country list and its filter, markup removed from the text Kunaki returns while a shipping option's name is kept as sent |
 | Order Fulfillment | Duplicate submission prevention across all four layers, atomic lock acquisition and release, a re-check after the lock that reads the order and its durable marker past WooCommerce's cache, a retry cron that decides on each order as it is now rather than as its batch loaded it (still processing, and not being sent by another process at that moment), meta storage, mixed cart detection, fallback marker recovery, reading the order back after each save that must not be lost (a write the database lost without an error is handled like one that threw), failure meta recording and cleanup, auto-retry with backoff, exhaustion handling, orphaned failure recovery (a permanent failure stays permanent), the record of each automatic send (written just before the request, deleted only once its result is saved) and holding an order whose send died, whoever meets the record first (marking it sent instead when its durable submitted marker is there, and never undoing the hold from a queued submission that threw), retry logic, the three outcomes for an order paid while the plugin was inactive, holding an order that was already waiting when the plugin went inactive for a day or more, leaving refunded discs out of what is sent, and taking an order with nothing left to send off the failure lists |
-| Order Status Sync | SHIPPED/DECLINED/PENDING transitions, tracking info extraction, auto-completion logic for pure-Kunaki vs. mixed orders, save-before-notify ordering |
+| Order Status Sync | SHIPPED/DECLINED/PENDING transitions, tracking info extraction, tracking details that aren't a carrier and a code kept out of the customer's email, auto-completion logic for pure-Kunaki vs. mixed orders, save-before-notify ordering |
 | Shipping Method | Rate calculation, Kunaki product filtering, transient cache hit/miss, state/province handling for US/CA vs. international, country name resolution |
 | Product Meta | 10-character alphanumeric validation, capability checks, admin column rendering, safe handling of absent POST fields |
 | Logger | Debug gating based on settings, log level routing, structured JSON context, invalid UTF-8 fallback |
@@ -313,7 +322,7 @@ This isolation strategy means tests execute in seconds, run in CI without infras
 | CLI Command | Dry-run listing, limit enforcement, sync dispatch, empty-queue handling |
 | Delivery Estimator | Transit day parsing, business-to-calendar conversion, percentile statistics, transient caching, date range formatting, end-to-end estimate generation |
 | Dashboard Widget | Hook registration, capability gating, zero/mixed-state count rendering, leaving a sent order out of "Action needed", circuit breaker warning display, manufacturing time stats, URL generation |
-| Settings | Settings field definitions, sanitization callbacks, defaults and range enforcement |
+| Settings | Settings field definitions, sanitization callbacks, defaults and range enforcement, the password kept off the list WooCommerce offers through its REST API |
 | Shipping Packages | Mixed cart splitting, per-package rate filtering, destination preservation, package naming, contents_cost recalculation, multi-package splitting, unsupported-country and outage messages on classic and block checkout |
 | Order Queries | Every order query works under legacy storage as well as HPOS (no `meta_query`, which WooCommerce ignores without HPOS) |
 | Bootstrap | Shipping method registration, hook registration, singleton orchestrator, admin asset loading per screen |
