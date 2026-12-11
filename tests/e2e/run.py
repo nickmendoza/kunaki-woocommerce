@@ -270,7 +270,9 @@ for mode in ['disable','enable']:
     want='hpos' if mode=='enable' else 'legacy'; got=wp('eval','echo \\Automattic\\WooCommerce\\Utilities\\OrderUtil::custom_orders_table_usage_is_enabled()?"hpos":"legacy";')
     t(f'order storage switched to {want}',got==want,got)
     wp('option','update','mock_kunaki_mode','ok'); clear()
-    scen('queue'); scen('variation'); scen('sync'); scen('queries')
+    scen('queue'); scen('variation'); scen('sync')
+    print('--- tracking details from Kunaki in the customer email'); scen('tracking_text')
+    scen('queries')
     oid=checkout_flow()
     if oid:
         o=wp('eval',f'$o=wc_get_order({oid}); if("processing"!==$o->get_status()){{$o->set_status("processing");$o->save();}} foreach(as_get_scheduled_actions(["hook"=>"kunaki_wc_submit_order","status"=>"pending","per_page"=>-1],"ids") as $i) ActionScheduler::runner()->process_action($i,"s"); $o=wc_get_order({oid}); echo $o->get_meta("_kunaki_submitted")."|".$o->get_meta("_kunaki_order_id");')

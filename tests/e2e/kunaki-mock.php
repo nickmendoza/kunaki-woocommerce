@@ -22,7 +22,11 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 			? '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText></Response>'
 			: '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>KUN' . count( $log ) . '</OrderId></Response>';
 	} else {
-		$r = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderStatus>' . get_option( 'mock_kunaki_status', 'PROCESSING' ) . '</OrderStatus><TrackingType>USPS</TrackingType><TrackingId>9400</TrackingId></Response>';
+		// mock_kunaki_tracking: array( 'type' => ..., 'id' => ... ) to report other
+		// tracking details. Escaped for XML, so the plugin reads them back as given.
+		$tracking = get_option( 'mock_kunaki_tracking' );
+		$tracking = is_array( $tracking ) ? $tracking : array();
+		$r = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderStatus>' . get_option( 'mock_kunaki_status', 'PROCESSING' ) . '</OrderStatus><TrackingType>' . htmlspecialchars( (string) ( $tracking['type'] ?? 'USPS' ), ENT_XML1 ) . '</TrackingType><TrackingId>' . htmlspecialchars( (string) ( $tracking['id'] ?? '9400' ), ENT_XML1 ) . '</TrackingId></Response>';
 	}
 	return array( 'headers' => array(), 'body' => $r, 'response' => array( 'code' => 200, 'message' => 'OK' ), 'cookies' => array(), 'filename' => null );
 }, 10, 3 );

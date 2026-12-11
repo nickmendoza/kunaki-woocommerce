@@ -66,6 +66,44 @@ case 'sync':
  t('return counts: 3 checked, 2 changed (new + PENDING)', $r===['checked'=>3,'updated'=>2],$r);
  $sh=0; foreach(get_option('mock_kunaki_log',[]) as $b) if(strpos($b,'K'.$ship)!==false) $sh++; t('no API call for the shipped order',0===$sh);
  break;
+case 'tracking_text':
+ // What the customer is emailed when Kunaki reports a shipped order. Tracking details that are not a carrier
+ // and a tracking code stay out of the email, and the admin is told where to find them.
+ foreach(wc_get_orders(['status'=>'processing','limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ delete_option('kunaki_wc_circuit_breaker'); update_option('mock_kunaki_mode','ok'); update_option('mock_kunaki_status','SHIPPED');
+ $GLOBALS['mails']=[]; add_filter('pre_wp_mail',function($r,$a){ $GLOBALS['mails'][]=$a; return true; },10,2);
+ // Ships one order with the given tracking. Returns the order ID, the email that carries the shipping note, and every email sent.
+ $ship=function($type,$tid) use($ids){ update_option('mock_kunaki_tracking',['type'=>$type,'id'=>$tid]);
+  $id=mk($ids['disc']); $o=wc_get_order($id); $o->set_billing_email('shopper@example.test'); $o->set_status('processing'); $o->save(); foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $a) ActionScheduler::store()->cancel_action($a);
+  $o=wc_get_order($id); $o->update_meta_data('_kunaki_order_id','K'.$id); $o->update_meta_data('_kunaki_submitted','yes'); $o->update_meta_data('_kunaki_all_items','yes'); $o->save();
+  $GLOBALS['mails']=[]; (new Kunaki_Order_Status_Sync())->sync_all_pending_orders();
+  $note=''; $all=''; foreach($GLOBALS['mails'] as $m){ $b=(string)$m['message']; $all.=$b; if(false!==strpos($b,'Kunaki order shipped')) $note=$b; }
+  return [$id,$note,$all]; };
+ $shown=function($body){ $at=strpos($body,'Kunaki order shipped'); return false===$at?'(no shipping note in any email)':trim(preg_replace('/\s+/',' ',substr($body,$at,260))); };
+ $admin_notes=function($id){ return implode("\n",array_map(fn($n)=>$n->content,wc_get_order_notes(['order_id'=>$id,'type'=>'internal']))); };
+ $held='left out of the customer';
+ // 1. Markup and a web address.
+ [$id,$note,$all]=$ship('USPS<img src=x onerror=alert(1)>','9400<script>alert(2)</script> https://evil.example/track'); $o=wc_get_order($id);
+ echo "EMAIL [markup] ".$shown($note)."\n";
+ t('markup: the customer is still emailed that the order shipped',false!==strpos($note,'Kunaki order shipped'),array_column($GLOBALS['mails'],'subject'));
+ t('markup: nothing Kunaki sent is in any email as markup or a link',false===strpos($all,'onerror')&&false===strpos($all,'alert(')&&false===strpos($all,'evil.example'),$shown($note));
+ t('markup: the email says no tracking number is available',false!==strpos($note,'No tracking number available'),$shown($note));
+ t('markup: the order is completed','completed'===$o->get_status(),$o->get_status());
+ t('markup: the tracking details are kept on the order as plain text',false!==strpos((string)$o->get_meta('_kunaki_tracking_id'),'9400')&&false===strpos($o->get_meta('_kunaki_tracking_type').$o->get_meta('_kunaki_tracking_id'),'<'),[$o->get_meta('_kunaki_tracking_type'),$o->get_meta('_kunaki_tracking_id')]);
+ t('markup: an order note tells the admin they were left out',false!==strpos($admin_notes($id),$held),$admin_notes($id));
+ // 2. A web address alone. WooCommerce makes a link of one in the email.
+ [$id,$note,$all]=$ship('UPS','https://evil.example/track'); $o=wc_get_order($id);
+ echo "EMAIL [address] ".$shown($note)."\n";
+ t('address: no link to it in any email',false!==strpos($note,'Kunaki order shipped')&&false===strpos($all,'evil.example'),$shown($note));
+ t('address: an order note tells the admin it was left out',false!==strpos($admin_notes($id),$held),$admin_notes($id));
+ t('address: it is kept on the order','https://evil.example/track'===(string)$o->get_meta('_kunaki_tracking_id'),$o->get_meta('_kunaki_tracking_id'));
+ // 3. A carrier and a tracking code, as Kunaki documents them: emailed as before.
+ [$id,$note,$all]=$ship('UPS','1Z999AA10123456784'); $o=wc_get_order($id);
+ echo "EMAIL [code] ".$shown($note)."\n";
+ t('code: the carrier and tracking code are in the email',false!==strpos($note,'Carrier: UPS, Tracking: 1Z999AA10123456784'),$shown($note));
+ t('code: no note about leaving anything out',false===strpos($admin_notes($id),$held),$admin_notes($id));
+ delete_option('mock_kunaki_tracking'); update_option('mock_kunaki_status','PROCESSING');
+ break;
 case 'queries':
  foreach(wc_get_orders(['status'=>['processing','on-hold'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
  delete_option('kunaki_wc_circuit_breaker'); delete_transient('kunaki_dashboard_counts'); update_option('mock_kunaki_mode','ok');

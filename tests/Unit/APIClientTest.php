@@ -227,6 +227,70 @@ class APIClientTest extends KunakiTestCase {
 		$this->assertSame( '9400111899223100001234', $result['tracking_id'] );
 	}
 
+	public function test_order_status_text_from_kunaki_comes_back_as_plain_text() {
+		// Escaped in the XML, so the parser hands back real markup.
+		$xml = '<Response>
+			<ErrorCode>0</ErrorCode>
+			<OrderId>567129&lt;b&gt;&lt;/b&gt;</OrderId>
+			<OrderStatus>shipped&lt;i&gt;&lt;/i&gt;</OrderStatus>
+			<TrackingType>Fedex&lt;img src=x onerror=alert(1)&gt;</TrackingType>
+			<TrackingId>XIU897Z9876&lt;a href="https://evil.example"&gt;&lt;/a&gt;</TrackingId>
+		</Response>';
+
+		$this->mock_successful_http_response( $xml );
+
+		$client = new Kunaki_API_Client( 'u', 'p', 'TEST' );
+		$result = $client->get_order_status( '567129' );
+
+		$this->assertSame( '567129', $result['order_id'] );
+		$this->assertSame( 'SHIPPED', $result['status'] );
+		$this->assertSame( 'Fedex', $result['tracking_type'] );
+		$this->assertSame( 'XIU897Z9876', $result['tracking_id'] );
+	}
+
+	public function test_error_text_from_kunaki_comes_back_as_plain_text() {
+		$xml = '<Response><ErrorCode>7</ErrorCode><ErrorText>Rejected&lt;img src=x onerror=alert(1)&gt;</ErrorText></Response>';
+		$this->mock_successful_http_response( $xml );
+
+		$client = new Kunaki_API_Client( 'u', 'p', 'TEST' );
+		$result = $client->get_order_status( '567129' );
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'Rejected', $result->get_error_message() );
+	}
+
+	public function test_submit_order_id_that_is_only_markup_counts_as_no_id() {
+		// The caller holds an order that came back with no ID, and never sends it again.
+		$xml = '<Response><ErrorCode>0</ErrorCode><OrderId>&lt;img src=x onerror=alert(1)&gt;</OrderId></Response>';
+		$this->mock_successful_http_response( $xml );
+
+		$client = new Kunaki_API_Client( 'u', 'p', 'TEST' );
+		$result = $client->submit_order(
+			array(
+				'name' => 'Jane', 'address_1' => '1 St', 'city' => 'LA',
+				'state' => 'CA', 'postcode' => '90210', 'country' => 'US',
+			),
+			'USPS',
+			array( array( 'product_id' => 'PXZZ111111', 'quantity' => 1 ) )
+		);
+
+		$this->assertSame( '', $result );
+	}
+
+	public function test_shipping_description_comes_back_exactly_as_kunaki_sent_it() {
+		// It is sent back to Kunaki with the order and has to match, so it is not tidied.
+		$xml = '<Response><ErrorCode>0</ErrorCode><Option><Description>UPS  Ground &amp; Air </Description><DeliveryTime>1-5  business days</DeliveryTime><Price>9.80</Price></Option></Response>';
+		$this->mock_successful_http_response( $xml );
+
+		$client  = new Kunaki_API_Client( 'u', 'p', 'TEST' );
+		$options = $client->get_shipping_options( 'United States', 'CA', '90210', array(
+			array( 'product_id' => 'PXZZ111111', 'quantity' => 1 ),
+		) );
+
+		$this->assertSame( 'UPS  Ground & Air ', $options[0]['description'] );
+		$this->assertSame( '1-5  business days', $options[0]['delivery_time'] );
+	}
+
 	public function test_order_status_http_failure() {
 		$this->mock_logger();
 

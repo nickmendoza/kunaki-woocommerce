@@ -134,7 +134,7 @@ class Kunaki_API_Client {
 			return $response;
 		}
 
-		return (string) $response->OrderId;
+		return self::plain_text( $response->OrderId );
 	}
 
 	/**
@@ -157,10 +157,10 @@ class Kunaki_API_Client {
 		}
 
 		return array(
-			'order_id'      => (string) $response->OrderId,
-			'status'        => strtoupper( (string) $response->OrderStatus ),
-			'tracking_type' => (string) $response->TrackingType,
-			'tracking_id'   => (string) $response->TrackingId,
+			'order_id'      => self::plain_text( $response->OrderId ),
+			'status'        => strtoupper( self::plain_text( $response->OrderStatus ) ),
+			'tracking_type' => self::plain_text( $response->TrackingType ),
+			'tracking_id'   => self::plain_text( $response->TrackingId ),
 		);
 	}
 
@@ -322,7 +322,7 @@ class Kunaki_API_Client {
 
 		$error_code = (int) $parsed->ErrorCode;
 		if ( 0 !== $error_code ) {
-			$error_text = (string) $parsed->ErrorText;
+			$error_text = self::plain_text( $parsed->ErrorText );
 			Kunaki_Logger::error( 'Kunaki API error.', array( 'error_code' => $error_code, 'error_text' => $error_text ) );
 			$error = new WP_Error( 'kunaki_api_error', $error_text, array( 'error_code' => $error_code ) );
 			$this->circuit_breaker->post_request( $error );
@@ -331,6 +331,25 @@ class Kunaki_API_Client {
 
 		$this->circuit_breaker->post_request( $parsed );
 		return $parsed;
+	}
+
+	/**
+	 * A text field of Kunaki's answer, as plain text on one line.
+	 *
+	 * These are shown to people: in order notes, in wp-admin, in alerts, and in
+	 * the email that tells a customer their order shipped. None of them is
+	 * meant to hold markup, so any that arrives is dropped here, before the
+	 * value is stored or shown.
+	 *
+	 * Not for a shipping option's description or delivery time. The
+	 * description is sent back to Kunaki with the order and has to match, and
+	 * WooCommerce strips markup from both where it shows them.
+	 *
+	 * @param mixed $value An element of the parsed answer.
+	 * @return string
+	 */
+	private static function plain_text( $value ) {
+		return sanitize_text_field( (string) $value );
 	}
 
 	/**

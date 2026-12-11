@@ -85,6 +85,83 @@ class OrderStatusSyncTest extends KunakiTestCase {
 		$this->sync->sync_all_pending_orders();
 	}
 
+	/**
+	 * @dataProvider tracking_that_is_a_carrier_and_a_code
+	 */
+	public function test_shipped_with_a_carrier_and_a_code_emails_them( $type, $id ) {
+		$order = $this->create_order_mock( 'KUN123', 'PROCESSING' );
+
+		$this->mock_api_status( 'KUN123', 'SHIPPED', $type, $id );
+		$this->mock_wc_get_orders( array( $order ) );
+
+		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_tracking_type', $type )->once();
+		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_tracking_id', $id )->once();
+		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_all_items' )->andReturn( 'yes' );
+		$order->shouldReceive( 'set_status' )->with( 'completed', Mockery::type( 'string' ) )->once();
+		$order->shouldReceive( 'save' )->once();
+		// The one note: nothing is said to the admin about leaving anything out.
+		$order->shouldReceive( 'add_order_note' )->with( "Kunaki order shipped! Carrier: {$type}, Tracking: {$id}", true )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_sync_note_pending' )->once();
+		$order->shouldReceive( 'save_meta_data' )->once();
+
+		$this->sync->sync_all_pending_orders();
+	}
+
+	public static function tracking_that_is_a_carrier_and_a_code() {
+		return array(
+			'UPS'                     => array( 'UPS', '1Z999AA10123456784' ),
+			"Kunaki's documented one" => array( 'Fedex', 'XIU897Z9876' ),
+			'spaces in the code'      => array( 'USPS', '9400 1118 9922 3100 0012 34' ),
+			'hyphens'                 => array( 'USPS First-Class Mail', 'AB-123-456' ),
+			'no carrier named'        => array( '', '9400111899223100001234' ),
+			'longest code allowed'    => array( 'UPS', str_repeat( '9', 64 ) ),
+		);
+	}
+
+	/**
+	 * WooCommerce prints a customer note into the email as it is, and makes a
+	 * link of any web or email address in it.
+	 *
+	 * @dataProvider tracking_that_is_not_a_carrier_and_a_code
+	 */
+	public function test_shipped_with_unexpected_tracking_keeps_it_out_of_the_customer_email( $type, $id, $stored_id = null ) {
+		$order = $this->create_order_mock( 'KUN123', 'PROCESSING' );
+
+		$this->mock_api_status( 'KUN123', 'SHIPPED', $type, $id );
+		$this->mock_wc_get_orders( array( $order ) );
+
+		// Kept on the order, where it is shown as text, for the admin to pass on.
+		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_tracking_type', Mockery::type( 'string' ) )->once();
+		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_tracking_id', null === $stored_id ? $id : $stored_id )->once();
+		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_all_items' )->andReturn( 'yes' );
+		$order->shouldReceive( 'set_status' )->with( 'completed', Mockery::type( 'string' ) )->once();
+		$order->shouldReceive( 'save' )->once();
+		// Only these two notes. Any other, such as one carrying the tracking, fails the test.
+		$order->shouldReceive( 'add_order_note' )->with( 'Kunaki order shipped! (No tracking number available)', true )->once();
+		$order->shouldReceive( 'add_order_note' )->with( Mockery::pattern( '/left out of the customer\'s email.*shown under Kunaki Fulfillment/' ), false )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_sync_note_pending' )->once();
+		$order->shouldReceive( 'save_meta_data' )->once();
+
+		$this->sync->sync_all_pending_orders();
+	}
+
+	public static function tracking_that_is_not_a_carrier_and_a_code() {
+		return array(
+			'a web address'            => array( 'UPS', 'https://evil.example/track' ),
+			'a www address'            => array( 'UPS', 'www.evil.example' ),
+			'an email address'         => array( 'UPS', 'track@evil.example' ),
+			'an address in the carrier' => array( 'see evil.example', '1Z999AA10123456784' ),
+			'a dot in the carrier'     => array( 'U.P.S', '1Z999AA10123456784' ),
+			'one character too long'   => array( 'UPS', str_repeat( '9', 65 ) ),
+			'a carrier too long'       => array( str_repeat( 'U', 65 ), '1Z999AA10123456784' ),
+			'a line break in the code' => array( 'UPS', "1Z999\n1Z888" ),
+			// What is left of markup once the API client has made it plain text.
+			'markup around an address' => array( 'UPS', '9400&lt;b&gt;&lt;/b&gt; https://evil.example/track', '9400 https://evil.example/track' ),
+		);
+	}
+
 	public function test_shipped_mixed_cart_stays_processing() {
 		$order = $this->create_order_mock( 'KUN123', '' );
 
