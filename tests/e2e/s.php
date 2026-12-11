@@ -25,6 +25,7 @@ case 'queue':
  t('queued job submits order to Kunaki', 'yes'===$o->get_meta('_kunaki_submitted') && $o->get_meta('_kunaki_order_id'), $o->get_meta_data());
  t('address hash stored', ''!==$o->get_meta('_kunaki_address_hash'));
  t('Country sent as Kunaki spelling', log_has('<Country>United States</Country>'));
+ t('the saved password is sent to Kunaki decrypted', log_has('<Password>S3cret-Stage-Pw!</Password>'), get_option('mock_kunaki_log'));
  $o->set_status('cancelled'); $o->save(); $notes=wc_get_order_notes(['order_id'=>$id]); t('cancel after submission adds warning note', (bool)array_filter($notes,fn($n)=>stripos($n->content,'kunaki')!==false&&stripos($n->content,$o->get_meta('_kunaki_order_id'))!==false));
  delete_option('mock_kunaki_log'); $id2=mk($ids['disc'],0,'processing'); $o2=wc_get_order($id2); $o2->set_status('cancelled'); $o2->save(); run_queue();
  t('order cancelled while queued is NOT sent', !log_has('<Order>'), get_option('mock_kunaki_log'));
@@ -127,6 +128,13 @@ case 'misc':
  t('every supported country is sent with a name on Kunaki\'s list', !$bad, $bad);
  t('supported countries cover all of Kunaki\'s list except Yugoslavia', array_values(array_diff($kunaki,$sent))===['Yugoslavia'], array_diff($kunaki,$sent));
  t('password encrypted at rest', false===strpos($GLOBALS['wpdb']->get_var("SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name='kunaki_wc_password'"),'S3cret'));
+ // Reading the option gives the stored value, so nothing that reads options (a REST route, an export) is handed the password.
+ $raw=(string)get_option('kunaki_wc_password');
+ t('a plain read of the option gives the stored, encrypted value, not the password', ''!==$raw && false===strpos($raw,'S3cret') && $raw===$GLOBALS['wpdb']->get_var("SELECT option_value FROM {$GLOBALS['wpdb']->options} WHERE option_name='kunaki_wc_password'"), $raw);
+ t('the plugin reads the password decrypted', 'S3cret-Stage-Pw!'===kunaki_wc_get_password(), kunaki_wc_get_password());
+ // What an options import or WordPress's all-options screen does: save back what was read.
+ update_option('kunaki_wc_password',get_option('kunaki_wc_password'));
+ t('saving back what a plain read returned leaves the password as it was', 'S3cret-Stage-Pw!'===kunaki_wc_get_password() && $raw===get_option('kunaki_wc_password'), [kunaki_wc_get_password(),get_option('kunaki_wc_password')]);
  // Real DB compare-and-swap.
  $st=wp_json_encode(['state'=>'open','failure_count'=>5,'last_failure_at'=>time()-999,'opened_at'=>time()-999]); update_option('kunaki_wc_circuit_breaker',$st,false);
  $a=new Kunaki_Circuit_Breaker(); $x=$a->pre_request(); $y=$a->pre_request(); t('first caller probes, second is blocked', true===$x && is_wp_error($y), [$x,$y]);
