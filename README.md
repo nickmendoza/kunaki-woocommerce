@@ -124,7 +124,7 @@ If your store only sells discs, you can also limit **WooCommerce > Settings > Ge
 The plugin is organized into sixteen single-responsibility components, coordinated by a singleton orchestrator. No component performs direct SQL outside controlled locking primitives.
 
 ```
-kunaki-woocommerce.php                   Bootstrap, constants, encryption filters, cron setup
+kunaki-woocommerce.php                   Bootstrap, constants, encryption filter, cron setup
 includes/
   class-kunaki-woocommerce.php           Orchestrator: loads components, registers hooks
   class-kunaki-api-client.php            Stateless XML API client (shipping, orders, status)
@@ -282,14 +282,15 @@ The Kunaki password is encrypted using AES-256-GCM before storage in `wp_options
 
 If decryption fails (typically after salt rotation during site migration), the plugin sets a persistent flag, displays an admin notice prompting the user to re-enter their password, and fires `kunaki_wc_password_decrypt_failed` once, which sends an alert if alerts are on. The flag clears itself if the password can be decrypted again, for example after the previous salts are restored.
 
-Encryption and decryption are applied transparently via `pre_update_option` and `option_{name}` filters. No plaintext password is stored in the database at any point after initial save.
+The password is encrypted by a `pre_update_option` filter whenever the option is saved. Nothing decrypts it as the option is read: `get_option( 'kunaki_wc_password' )` and `wp option get kunaki_wc_password` return the stored, encrypted value, and only the plugin's own `kunaki_wc_get_password()` returns the password. So whatever reads options without knowing about this one (a REST route, an export, another plugin) gets nothing it can use. A value that is saved back as it was read, by an options import or WordPress's all-options screen, is left as it is and not encrypted a second time. No plaintext password is stored in the database at any point after initial save.
 
 ### Credential Handling
 
 - Credentials appear in API payloads only for authenticated operations (order submission and status polling). Shipping rate lookups are unauthenticated.
 - All API request/response logging automatically redacts `<UserId>` and `<Password>` XML elements before writing to the WooCommerce log.
 - The settings page never sends the saved password to the browser. The field is always blank, and submitting it blank keeps the saved password.
-- The saved password is not offered through WooCommerce's REST API either. WooCommerce lists every settings page there (`/wc/v3/settings/kunaki`, and the same under `/wc/v2` and `/wc-analytics`) with each option's saved value, for anyone who may manage WooCommerce and for any API key of theirs, a read-only key included. The plugin takes the password off that list, so it can't be read or set there. Set it on the settings page, or with `wp option update kunaki_wc_password`, which encrypts it the same way.
+- The saved password and the Slack webhook URL are not listed in WooCommerce's REST API. WooCommerce lists every settings page there (`/wc/v3/settings/kunaki`, and the same under `/wc/v2` and `/wc-analytics`) with each option's saved value, for anyone who may manage WooCommerce and for any API key of theirs, a read-only key included. The plugin takes both off that list, so they can't be read or set there. Set them on the settings page, or with `wp option update`, which encrypts the password the same way.
+- WooCommerce before 11.1.1 has one more route, `/wc-admin/options`, which returns any option by name to an administrator and to any API key of theirs, a read-only key included. Asked for the password, it returns the encrypted value, which is no use without the site's keys. It does return the Slack webhook URL, which is stored as it is. From 11.1.1 the route refuses both.
 
 ### Text From Kunaki
 
@@ -305,11 +306,11 @@ The test suite runs entirely outside WordPress. No WordPress installation, no da
 
 This isolation strategy means tests execute in seconds, run in CI without infrastructure, and validate plugin logic without conflating it with WordPress behavior.
 
-823 unit tests cover:
+830 unit tests cover:
 
 | Area | What's Validated |
 |------|-----------------|
-| API Client | XML request construction, response parsing, HTTP error handling, HTML-wrapped response extraction, credential injection, the supported-country list and its filter, markup removed from the text Kunaki returns while a shipping option's name is kept as sent |
+| API Client | XML request construction, response parsing, HTTP error handling, HTML-wrapped response extraction, credential injection, the supported-country list and its filter, markup removed from the text Kunaki returns while a shipping option's name is kept as sent, the saved password decrypted for the request |
 | Order Fulfillment | Duplicate submission prevention across all four layers, atomic lock acquisition and release, a re-check after the lock that reads the order and its durable marker past WooCommerce's cache, a retry cron that decides on each order as it is now rather than as its batch loaded it (still processing, and not being sent by another process at that moment), meta storage, mixed cart detection, fallback marker recovery, reading the order back after each save that must not be lost (a write the database lost without an error is handled like one that threw), failure meta recording and cleanup, auto-retry with backoff, exhaustion handling, orphaned failure recovery (a permanent failure stays permanent), the record of each automatic send (written just before the request, deleted only once its result is saved) and holding an order whose send died, whoever meets the record first (marking it sent instead when its durable submitted marker is there, and never undoing the hold from a queued submission that threw), retry logic, the three outcomes for an order paid while the plugin was inactive, holding an order that was already waiting when the plugin went inactive for a day or more, leaving refunded discs out of what is sent, and taking an order with nothing left to send off the failure lists |
 | Order Status Sync | SHIPPED/DECLINED/PENDING transitions, tracking info extraction, tracking details that aren't a carrier and a code kept out of the customer's email, auto-completion logic for pure-Kunaki vs. mixed orders, save-before-notify ordering |
 | Shipping Method | Rate calculation, Kunaki product filtering, transient cache hit/miss, state/province handling for US/CA vs. international, country name resolution |
@@ -322,14 +323,14 @@ This isolation strategy means tests execute in seconds, run in CI without infras
 | CLI Command | Dry-run listing, limit enforcement, sync dispatch, empty-queue handling |
 | Delivery Estimator | Transit day parsing, business-to-calendar conversion, percentile statistics, transient caching, date range formatting, end-to-end estimate generation |
 | Dashboard Widget | Hook registration, capability gating, zero/mixed-state count rendering, leaving a sent order out of "Action needed", circuit breaker warning display, manufacturing time stats, URL generation |
-| Settings | Settings field definitions, sanitization callbacks, defaults and range enforcement, the password kept off the list WooCommerce offers through its REST API |
+| Settings | Settings field definitions, sanitization callbacks, defaults and range enforcement, the password and the Slack webhook URL kept off the list WooCommerce offers through its REST API |
 | Shipping Packages | Mixed cart splitting, per-package rate filtering, destination preservation, package naming, contents_cost recalculation, multi-package splitting, unsupported-country and outage messages on classic and block checkout |
 | Order Queries | Every order query works under legacy storage as well as HPOS (no `meta_query`, which WooCommerce ignores without HPOS) |
 | Bootstrap | Shipping method registration, hook registration, singleton orchestrator, admin asset loading per screen |
 | Uninstall | Order history, product links and the record of when the plugin was inactive kept by default, locks, cached rates and what the update checker stored always removed, all data removed when the store opts in |
 | Updater | Building the update library's checker for this repository from the library version in `vendor/` (not a newer one another plugin has loaded), finding that library beside the plugin file and naming its two classes in the order they are built, loading what the checker is made of, and what it builds every time, before it is built, so that a library with one of those missing is turned down while nothing is hooked into WordPress yet (and one that only lacks its optional debug panel is not), offering only a release that carries the built ZIP (never a source archive, a tag or a branch), setting both limits before the checker exists so that one which fails part-way is limited too, a ZIP name that matches what the release workflow builds, doing nothing when the library is missing, a library that throws never taking the plugin down, the note on the Plugins page when update notices are off and why, what "Check for updates" says when the newest release has no ZIP, that the installed library is the pinned version and has the classes, methods and names the plugin relies on, and that the main file starts it whether or not WooCommerce is active and after its own deactivation hook |
 | Release Check | The check a release ZIP has to pass before it is published: refused when its version isn't the tag's (the plugin header and `KUNAKI_WC_VERSION` have to agree with each other, in a pull request too, and with the tag at a release), without the updater file, without the update library (what `git archive` or a build that leaves `vendor/` out would produce), with any PHP file of that library missing, changed or added compared with the copy Composer installed, or with the library at any commit but the one that was read and tested; that a library at another commit, at one Composer didn't record, or with changed code is refused before any of it runs; that the library is loaded through the plugin's own code, so a plugin that has stopped finding or loading it, or that asks it for a part it doesn't have, is refused as well; that the library Composer installs today is the commit that was read; that the release workflow runs the check on the ZIP it built, with the tag, before publishing it; and that it publishes a tag that isn't a plain version number as a pre-release, which stores are never offered |
-| Encryption | AES-256-GCM round-trip, invalid/corrupt input handling, salt rotation detection, and that listeners are told once and can't break reading the password |
+| Encryption | AES-256-GCM round-trip, invalid/corrupt input handling, salt rotation detection, that listeners are told once and can't break reading the password, reading the saved password decrypted, and leaving a value alone when it is saved back as it was read (while still encrypting a new password that only looks encrypted) |
 
 ```bash
 composer install
