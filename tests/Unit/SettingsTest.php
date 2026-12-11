@@ -68,15 +68,15 @@ class SettingsTest extends KunakiTestCase {
 		$this->assertNotFalse( has_filter( 'woocommerce_admin_settings_sanitize_option_kunaki_wc_alert_slack_webhook', array( $this->settings, 'note_refused_slack_url' ) ) );
 	}
 
-	public function test_password_is_taken_off_the_rest_api_list_after_woocommerce_fills_it() {
+	public function test_secrets_are_taken_off_the_rest_api_list_after_woocommerce_fills_it() {
 		// WooCommerce fills the list on this filter at priority 10.
 		$this->assertSame(
 			PHP_INT_MAX,
-			has_filter( 'woocommerce_settings-kunaki', array( $this->settings, 'keep_password_out_of_rest_api' ) )
+			has_filter( 'woocommerce_settings-kunaki', array( $this->settings, 'keep_secrets_out_of_rest_api' ) )
 		);
 	}
 
-	public function test_only_the_password_is_left_out_of_the_rest_api() {
+	public function test_only_the_password_and_the_slack_url_are_left_out_of_the_rest_api() {
 		// As WooCommerce registers a page: one entry per field, each with the option it reads.
 		$registered = array();
 		foreach ( $this->settings->get_settings_for_default_section() as $field ) {
@@ -85,19 +85,23 @@ class SettingsTest extends KunakiTestCase {
 			}
 		}
 		$this->assertContains( 'kunaki_wc_password', array_column( $registered, 'id' ) );
+		$this->assertContains( 'kunaki_wc_alert_slack_webhook', array_column( $registered, 'id' ) );
 
-		$offered = $this->settings->keep_password_out_of_rest_api( $registered );
+		$offered = $this->settings->keep_secrets_out_of_rest_api( $registered );
 
 		$this->assertNotContains( 'kunaki_wc_password', array_column( $offered, 'id' ) );
-		$this->assertCount( count( $registered ) - 1, $offered );
+		$this->assertNotContains( 'kunaki_wc_alert_slack_webhook', array_column( $offered, 'id' ) );
+		$this->assertCount( count( $registered ) - 2, $offered );
 		$this->assertContains( 'kunaki_wc_user_id', array_column( $offered, 'id' ) );
+		// The switch beside the URL is no secret.
+		$this->assertContains( 'kunaki_wc_alert_slack_enabled', array_column( $offered, 'id' ) );
 		// A list again, not one with a gap: WooCommerce's controller returns it as JSON.
 		$this->assertSame( range( 0, count( $offered ) - 1 ), array_keys( $offered ) );
 	}
 
 	public function test_a_rest_api_list_that_is_not_a_list_is_left_alone() {
-		$this->assertFalse( $this->settings->keep_password_out_of_rest_api( false ) );
-		$this->assertSame( array( 'not a setting' ), $this->settings->keep_password_out_of_rest_api( array( 'not a setting' ) ) );
+		$this->assertFalse( $this->settings->keep_secrets_out_of_rest_api( false ) );
+		$this->assertSame( array( 'not a setting' ), $this->settings->keep_secrets_out_of_rest_api( array( 'not a setting' ) ) );
 	}
 
 	public function test_refused_slack_url_is_reported_after_saving() {
