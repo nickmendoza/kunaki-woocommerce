@@ -266,6 +266,7 @@ for mode in ['disable','enable']:
     print('--- an order cancelled while the retry cron has it in its batch'); scen('cancelled_mid_batch')
     print('--- a Retry killed while it waits for Kunaki'); scen('retry_killed')
     print('--- an automatic send killed while it waits for Kunaki'); scen('send_killed')
+    print('--- a save that fails without throwing'); scen('save_lost')
     update_screen(100 if mode=='disable' else 200)
 admin(); stampede()
 print('--- update notices from GitHub releases'); scen('updates'); updates_admin(); damaged_library()

@@ -27,11 +27,14 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 	protected function set_up() {
 		parent::set_up();
-		$this->fulfillment      = new Kunaki_Order_Fulfillment();
+		$this->fulfillment      = new FulfillmentWithReadBack();
 		$this->meta_saves       = 0;
 		$this->meta_save_throws = false;
 		$this->save_throws      = false;
 		$this->cleaned_posts    = array();
+
+		FulfillmentWithReadBack::$read_back = null;
+		FulfillmentWithReadBack::$asked     = array();
 
 		$test = $this;
 		Functions\when( 'clean_post_cache' )->alias( function ( $id ) use ( $test ) {
@@ -85,6 +88,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_queued_submission_exception_records_retryable_failure() {
+		$this->saves_land();
 		$order = $this->create_order_mock();
 		$order->shouldReceive( 'get_status' )->andReturn( 'processing' );
 		// First get_meta('_kunaki_submitted') call throws inside handle_order_processing;
@@ -252,6 +256,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_error_note_when_no_shipping_description() {
+		$this->saves_land();
 		$order = $this->create_submittable_order();
 
 		Functions\expect( 'get_post_meta' )->with( 42, '_kunaki_product_id', true )->andReturn( 'PXZZ111111' );
@@ -279,6 +284,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_successful_submission_stores_meta() {
+		$this->saves_land();
 		$order = $this->create_full_order_mock( 'PXZZ111111' );
 
 		Functions\expect( 'wp_remote_post' )->once()
@@ -310,6 +316,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_country_name_strips_parenthetical_code() {
+		$this->saves_land();
 		$order = $this->create_submittable_order();
 
 		Functions\expect( 'get_post_meta' )
@@ -361,6 +368,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_api_failure_adds_error_note() {
+		$this->saves_land();
 		$order = $this->create_full_order_mock( 'PXZZ111111' );
 
 		Functions\expect( 'wp_remote_post' )->once()
@@ -382,6 +390,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_submission_uses_variation_kunaki_id() {
+		$this->saves_land();
 		$item = Mockery::mock( 'WC_Order_Item_Product' );
 		$item->shouldReceive( 'get_product_id' )->andReturn( 42 );
 		$item->shouldReceive( 'get_variation_id' )->andReturn( 43 );
@@ -417,6 +426,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_deactivation_hands_queued_orders_to_retry_queue() {
+		$this->saves_land();
 		$action = Mockery::mock( 'ActionScheduler_Action' );
 		$action->shouldReceive( 'get_args' )->andReturn( array( 'order_id' => 100 ) );
 
@@ -460,6 +470,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_mixed_cart_sets_all_items_no() {
+		$this->saves_land();
 		$item_kunaki = Mockery::mock( 'WC_Order_Item_Product' );
 		$item_kunaki->shouldReceive( 'get_product_id' )->andReturn( 42 );
 		$item_kunaki->shouldReceive( 'get_variation_id' )->andReturn( 0 );
@@ -499,6 +510,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_non_us_ca_sends_empty_state() {
+		$this->saves_land();
 		$captured_body = null;
 		$order = $this->create_full_order_mock( 'PXZZ111111', 'GB', '' );
 
@@ -524,6 +536,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_aggregates_duplicate_kunaki_product_quantities() {
+		$this->saves_land();
 		$captured_body = null;
 
 		$item1 = Mockery::mock( 'WC_Order_Item_Product' );
@@ -570,6 +583,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_fallback_marker_restores_meta_and_cleans_up() {
+		$this->saves_land();
 		$db = $this->mock_wpdb_marker( 'KUN555' );
 
 		$order = $this->create_order_mock();
@@ -1707,6 +1721,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_successful_submission_clears_failure_meta() {
+		$this->saves_land();
 		$order = $this->create_full_order_mock( 'PXZZ111111' );
 
 		Functions\expect( 'wp_remote_post' )->once()
@@ -1730,6 +1745,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_attempt_counter_increments() {
+		$this->saves_land();
 		$order = $this->create_full_order_mock( 'PXZZ111111' );
 
 		Functions\expect( 'wp_remote_post' )->once()
@@ -2045,6 +2061,188 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
 	}
 
+	// ── A save that doesn't land, though nothing throws ──────────────
+	// A database error makes $wpdb return false, and WooCommerce's save() and
+	// save_meta_data() carry on as if the write had worked.
+
+	/**
+	 * @dataProvider kunaki_failures
+	 */
+	public function test_a_failure_whose_save_is_lost_writes_its_backup_record_and_the_send_record_goes( $answer ) {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta, array(), $answer );
+		$this->writes_lost( '_kunaki_fulfillment_error' );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertContains( 'request', $db->log );
+		$this->assertSame( array( array( '_kunaki_fulfillment_error' => $meta['_kunaki_fulfillment_error'] ) ), FulfillmentWithReadBack::$asked, 'The read-back asks for the key the retry cron finds the order by.' );
+		$this->assertSame( $meta['_kunaki_fulfillment_error'], $db->rows['_kunaki_failed_100'], 'The retry cron restores it from here.' );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	/**
+	 * @dataProvider kunaki_failures
+	 */
+	public function test_a_failure_that_nothing_could_record_keeps_the_send_record( $answer ) {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta, array(), $answer );
+		$this->writes_lost( '_kunaki_fulfillment_error' );
+		$db->refuse[]       = '_kunaki_failed_100';
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// Kept, so the next retry cron run holds the order and alerts. Deleted,
+		// the order would be lost: not listed, never retried.
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_failed_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function test_a_failure_whose_save_is_lost_counts_a_backup_record_an_earlier_failure_left() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_failed_100' => 'Kunaki was unreachable.' ) );
+		Functions\when( 'wp_remote_post' )->justReturn( new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' ) );
+		$this->writes_lost( '_kunaki_fulfillment_error' );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// The retry cron restores the earlier record, so the order is found.
+		$this->assertSame( 'Kunaki was unreachable.', $db->rows['_kunaki_failed_100'] );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+	}
+
+	public function test_a_success_without_an_order_id_whose_hold_is_lost_keeps_the_send_record_and_raises_no_alert() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta, array(), '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText></Response>' );
+		$this->writes_lost( '_kunaki_fulfillment_exhausted' );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertSame( array( '_kunaki_fulfillment_exhausted', '_kunaki_fulfillment_last_error' ), array_keys( FulfillmentWithReadBack::$asked[0] ) );
+		// Kept, so the next retry cron run holds the order, and alerts then.
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertStringStartsWith( '[kunaki-permanent] [kunaki-no-alert] ', $db->rows['_kunaki_failed_100'] );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function test_a_sent_order_whose_save_is_lost_is_marked_sent_by_saving_its_meta_again() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		// The first read-back finds it unsaved, the one after save_meta_data() finds it saved.
+		$answers                            = array( false, true );
+		FulfillmentWithReadBack::$read_back = function () use ( &$answers ) {
+			return array_shift( $answers );
+		};
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$sent_as = array( '_kunaki_submitted' => 'yes', '_kunaki_order_id' => 'KUN777' );
+		$this->assertSame( array( $sent_as, $sent_as ), FulfillmentWithReadBack::$asked );
+		$this->assertSame( 1, $this->meta_saves );
+		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function test_a_sent_order_whose_saves_are_all_lost_keeps_kunakis_id_in_its_backup_record() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$this->writes_lost( '_kunaki_submitted' );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// The next send of this order restores it as sent instead of sending it again.
+		$this->assertSame( 'KUN777', $db->rows['_kunaki_submitted_100'] );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function test_a_sent_order_that_nothing_could_record_keeps_its_lock_and_send_record() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$this->writes_lost( '_kunaki_submitted' );
+		$db->refuse[]       = '_kunaki_submitted_100';
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows, 'Kunaki has the order: once the lock expires, it is held, not sent again.' );
+		$this->assertArrayHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function test_a_restore_from_the_backup_sent_record_whose_save_is_lost_keeps_both_records() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_submitted_100' => 'KUN555', '_kunaki_sending_100' => (string) ( time() - 600 ) ) );
+		$this->writes_lost( '_kunaki_submitted' );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertNotContains( 'request', $db->log );
+		$this->assertSame( array( array( '_kunaki_submitted' => 'yes', '_kunaki_order_id' => 'KUN555' ) ), FulfillmentWithReadBack::$asked );
+		// The next process to take the order's lock restores it again.
+		$this->assertSame( 'KUN555', $db->rows['_kunaki_submitted_100'] );
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	/**
+	 * @dataProvider backup_failure_records
+	 */
+	public function test_the_retry_cron_keeps_a_backup_failure_record_whose_restore_is_lost( $record, $asked ) {
+		$meta  = new \ArrayObject();
+		$order = $this->create_waiting_order( $meta, new \ArrayObject() );
+		$db    = $this->ready_for_recovery( $order, array( '_kunaki_failed_100' => $record ) );
+		$this->writes_lost( $asked );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->retry_failed_orders();
+
+		$this->assertSame( $record, $db->rows['_kunaki_failed_100'], 'Left for the next run.' );
+	}
+
+	public function backup_failure_records() {
+		return array(
+			'retrying' => array( 'Kunaki was unreachable.', '_kunaki_fulfillment_error' ),
+			'held'     => array( '[kunaki-permanent] No matching Kunaki shipping method.', '_kunaki_fulfillment_exhausted' ),
+		);
+	}
+
+	/**
+	 * The read-back itself, on the real class: past the cache, every value compared.
+	 *
+	 * @dataProvider read_backs
+	 */
+	public function test_the_read_back_reads_past_the_cache_and_compares_every_value( $in_db, $expected, $answer ) {
+		$stored = Mockery::mock( 'WC_Order' );
+		$stored->shouldReceive( 'get_meta' )->andReturnUsing( function ( $key ) use ( $in_db ) {
+			return isset( $in_db[ $key ] ) ? $in_db[ $key ] : '';
+		} );
+		Functions\expect( 'wc_get_order' )->once()->with( 100 )->andReturn( false === $in_db ? false : $stored );
+		\WC_Cache_Helper::$invalidated = array();
+
+		$saved_as = new \ReflectionMethod( Kunaki_Order_Fulfillment::class, 'saved_as' );
+		if ( PHP_VERSION_ID < 80100 ) {
+			$saved_as->setAccessible( true );
+		}
+
+		$this->assertSame( $answer, $saved_as->invoke( null, 100, $expected ) );
+		$this->assertSame( array( 'orders' ), \WC_Cache_Helper::$invalidated );
+		$this->assertSame( array( 100 ), $this->cleaned_posts );
+	}
+
+	public function read_backs() {
+		$sent = array( '_kunaki_submitted' => 'yes', '_kunaki_order_id' => 'KUN777' );
+		return array(
+			'all there'           => array( $sent, $sent, true ),
+			'one missing'         => array( array( '_kunaki_order_id' => 'KUN777' ), $sent, false ),
+			'one different'       => array( array( '_kunaki_submitted' => 'yes', '_kunaki_order_id' => 'KUN1' ), $sent, false ),
+			'a number as stored'  => array( array( '_kunaki_fulfillment_attempts' => 2 ), array( '_kunaki_fulfillment_attempts' => '2' ), true ),
+			'no order'            => array( false, $sent, false ),
+		);
+	}
+
 	public function test_retry_writes_no_send_record_of_its_own() {
 		$meta               = new \ArrayObject();
 		list( $order, $db ) = $this->ready_to_send( $meta );
@@ -2269,6 +2467,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_recover_orphaned_failure_restores_meta() {
+		$this->saves_land();
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
@@ -2309,6 +2508,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_fallback_marker_recovery_adds_order_note() {
+		$this->saves_land();
 		$this->mock_wpdb_marker( 'KUN555' );
 
 		$order = $this->create_order_mock();
@@ -2333,6 +2533,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	 * that fresh copy.
 	 */
 	public function test_fallback_marker_is_read_under_the_lock_and_restored_onto_a_fresh_copy() {
+		$this->saves_land();
 		$db = $this->mock_wpdb_marker( 'KUN555' );
 
 		// This process's copy, from before the other process sent the order.
@@ -2406,6 +2607,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_save_fails_but_save_meta_succeeds() {
+		$this->saves_land();
 		$delete_calls = array();
 
 		$wpdb = Mockery::mock( 'wpdb' );
@@ -2776,6 +2978,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_circuit_open_records_failure_without_incrementing_attempts() {
+		$this->saves_land();
 		$order = $this->create_full_order_mock( 'PXZZ111111' );
 
 		// Circuit breaker in open state, cooldown not yet elapsed.
@@ -2819,6 +3022,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_record_failure_add_order_note_throws_does_not_propagate() {
+		$this->saves_land();
 		$order = $this->create_full_order_mock( 'PXZZ111111' );
 
 		Functions\expect( 'wp_remote_post' )->once()
@@ -2916,6 +3120,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_credentials_invalid_records_failure_without_incrementing_attempts() {
+		$this->saves_land();
 		$order = $this->create_full_order_mock( 'PXZZ111111' );
 
 		Functions\when( 'get_option' )->alias( function ( $key, $default = '' ) {
@@ -2965,6 +3170,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_permanent_failure_immediately_exhausts() {
+		$this->saves_land();
 		$order = $this->create_submittable_order();
 
 		Functions\expect( 'get_post_meta' )->with( 42, '_kunaki_product_id', true )->andReturn( 'PXZZ111111' );
@@ -3021,6 +3227,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_success_path_add_order_note_throws_does_not_propagate() {
+		$this->saves_land();
 		$order = $this->create_full_order_mock( 'PXZZ111111' );
 
 		Functions\expect( 'wp_remote_post' )->once()
@@ -3111,6 +3318,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	// --- Shipping chosen at Retry ---
 
 	public function test_stored_shipping_choice_is_used_when_the_order_has_no_kunaki_shipping_line() {
+		$this->saves_land();
 		// An admin clicked Retry earlier and accepted this option. The submission
 		// then failed for a temporary reason, and the retry cron is sending it now.
 		$order = $this->create_submittable_order();
@@ -3146,6 +3354,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	// --- Orders paid while the plugin was inactive ---
 
 	public function test_missed_order_that_is_recent_and_has_kunaki_shipping_is_handed_to_the_retry_cron() {
+		$this->saves_land();
 		$order = $this->create_missed_order( true );
 		$order->shouldReceive( 'get_meta' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_ATTEMPTS )->andReturn( '' );
 		$order->shouldReceive( 'update_meta_data' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_FAILED, Mockery::type( 'string' ) )->once();
@@ -3168,6 +3377,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_missed_order_that_waited_too_long_is_held_for_a_click() {
+		$this->saves_land();
 		$order = $this->create_missed_order( true );
 		$order->shouldReceive( 'get_meta' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_ATTEMPTS )->andReturn( '' );
 		$order->shouldReceive( 'update_meta_data' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_FAILED, Mockery::type( 'string' ) )->once();
@@ -3193,6 +3403,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	 * @dataProvider waited_too_long_or_not
 	 */
 	public function test_missed_order_without_kunaki_shipping_is_always_held( $waited_too_long ) {
+		$this->saves_land();
 		// Placed while the plugin was inactive: the customer picked another shipping method.
 		$order = $this->create_missed_order( false );
 		$order->shouldReceive( 'get_meta' )->with( Kunaki_Order_Fulfillment::META_FULFILLMENT_ATTEMPTS )->andReturn( '' );
@@ -3272,6 +3483,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	 * @dataProvider markers_for_orders_the_scan_held
 	 */
 	public function test_recover_marker_for_an_order_the_scan_held_raises_no_alert( $prefix, $flagged ) {
+		$this->saves_land();
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_exhausted', 'yes' )->once();
@@ -3364,6 +3576,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_recover_permanent_marker_restores_the_order_as_held() {
+		$this->saves_land();
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_exhausted', 'yes' )->once();
@@ -3406,6 +3619,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	}
 
 	public function test_recover_marker_that_carries_the_shipping_flag_restores_the_flag() {
+		$this->saves_land();
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_fulfillment_exhausted', 'yes' )->once();
@@ -3777,5 +3991,28 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		} );
 
 		$GLOBALS['wpdb'] = $wpdb;
+	}
+
+	/**
+	 * This test's saves land. Its order is built from strict mocks, which can't
+	 * be read back after a save, so the read-back is answered yes.
+	 */
+	private function saves_land() {
+		FulfillmentWithReadBack::$read_back = function () {
+			return true;
+		};
+	}
+
+	/**
+	 * The writes of these meta keys don't land, though nothing throws: what a
+	 * database error does to WooCommerce's save() and save_meta_data(). A
+	 * read-back that asks for any of them is answered no.
+	 *
+	 * @param string ...$keys Meta keys.
+	 */
+	private function writes_lost( ...$keys ) {
+		FulfillmentWithReadBack::$read_back = function ( $order_id, array $expected ) use ( $keys ) {
+			return ! array_intersect( $keys, array_keys( $expected ) );
+		};
 	}
 }

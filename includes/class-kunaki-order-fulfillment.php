@@ -35,6 +35,12 @@ class Kunaki_Order_Fulfillment {
 	// Kunaki. Order data, like the other durable markers: it stops a duplicate.
 	const SENDING_MARKER_PREFIX = '_kunaki_sending_';
 
+	// What record_failure() managed to save: the failure on the order itself,
+	// only its durable marker (which the retry cron restores), or nothing.
+	private const RECORDED_ON_ORDER  = 'order';
+	private const RECORDED_AS_BACKUP = 'backup';
+	private const NOT_RECORDED       = '';
+
 	const SUBMIT_ACTION = 'kunaki_wc_submit_order';
 	const ACTION_GROUP  = 'kunaki-woocommerce';
 
@@ -395,8 +401,12 @@ class Kunaki_Order_Fulfillment {
 
 		if ( is_wp_error( $result ) ) {
 			Kunaki_Logger::error( 'Kunaki submission failed.', array( 'order_id' => $order_id, 'error' => $result->get_error_message() ) );
-			$this->record_failure( $order, $result->get_error_message(), $result->get_error_code() );
-			$outcome_saved = true;
+			// Only counted as saved when something was: otherwise the send's
+			// record stays, and the next retry cron run holds the order.
+			$outcome_saved = self::NOT_RECORDED !== $this->record_failure( $order, $result->get_error_message(), $result->get_error_code() );
+			if ( ! $outcome_saved ) {
+				Kunaki_Logger::error( "Kunaki's answer could not be recorded. The send record stays, so the retry cron holds the order.", array( 'order_id' => $order_id ) );
+			}
 			return;
 		}
 
@@ -428,8 +438,15 @@ class Kunaki_Order_Fulfillment {
 		$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
 		$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
 
+		// Checked in the database, not taken from the save: WooCommerce carries
+		// on when a write fails without throwing, and an order Kunaki has that
+		// isn't marked sent here is sent again by the next status change.
+		$sent_as = array( self::META_KUNAKI_SUBMITTED => 'yes', self::META_KUNAKI_ORDER_ID => $result );
 		try {
 			$order->save();
+			if ( ! static::saved_as( $order_id, $sent_as ) ) {
+				throw new \RuntimeException( 'The order was saved without its Kunaki order ID.' );
+			}
 		} catch ( \Throwable $e ) {
 			// Order exists at Kunaki but meta failed to persist — mark submitted
 			// directly so the hook never resubmits a duplicate.
@@ -437,6 +454,9 @@ class Kunaki_Order_Fulfillment {
 			$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
 			try {
 				$order->save_meta_data();
+				if ( ! static::saved_as( $order_id, $sent_as ) ) {
+					throw new \RuntimeException( 'The order was saved without its Kunaki order ID.' );
+				}
 				$outcome_saved = true;
 			} catch ( \Throwable $_ ) {
 				// Last resort: write a durable marker directly to wp_options so
@@ -525,8 +545,11 @@ class Kunaki_Order_Fulfillment {
 		$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
 		try {
 			$order->save();
+			if ( ! static::saved_as( $order_id, array( self::META_KUNAKI_SUBMITTED => 'yes', self::META_KUNAKI_ORDER_ID => $kunaki_order_id ) ) ) {
+				throw new \RuntimeException( 'The restored order was saved without its Kunaki order ID.' );
+			}
 		} catch ( \Throwable $_ ) {
-			// Still can't save — leave the marker for the next attempt.
+			// Still can't save, or the save didn't land — leave the marker for the next attempt.
 			return;
 		}
 		$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_submitted_' . $order_id ) );
@@ -577,7 +600,7 @@ class Kunaki_Order_Fulfillment {
 	 * @param string   $message The order's message: what happened, and what to check.
 	 */
 	private function hold_send_of_unknown_outcome( $order, $message ) {
-		if ( ! $this->record_failure( $order, $message, '', true, false ) ) {
+		if ( self::RECORDED_ON_ORDER !== $this->record_failure( $order, $message, '', true, false ) ) {
 			return;
 		}
 		global $wpdb;
@@ -600,6 +623,33 @@ class Kunaki_Order_Fulfillment {
 		WC_Cache_Helper::invalidate_cache_group( 'orders' );
 		clean_post_cache( $order_id );
 		return wc_get_order( $order_id );
+	}
+
+	/**
+	 * Whether the order in the database has these meta values.
+	 *
+	 * WooCommerce doesn't report a write that $wpdb failed: save() and
+	 * save_meta_data() return as if it worked. So a save that must not be
+	 * lost is checked here, past the cache. A false "no" is harmless: the
+	 * caller keeps its backup record, and the next run restores from it.
+	 *
+	 * Protected for the unit tests, whose order mocks can't be read back.
+	 *
+	 * @param int   $order_id WooCommerce order ID.
+	 * @param array $expected Meta key => value.
+	 * @return bool
+	 */
+	protected static function saved_as( $order_id, array $expected ) {
+		$fresh = self::read_order_from_db( $order_id );
+		if ( ! $fresh ) {
+			return false;
+		}
+		foreach ( $expected as $key => $value ) {
+			if ( (string) $value !== (string) $fresh->get_meta( $key ) ) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -656,7 +706,9 @@ class Kunaki_Order_Fulfillment {
 	 * @param string   $error_code    WP_Error code (used to skip counting circuit-open rejections).
 	 * @param bool     $permanent     Whether the error is permanent (immediately mark exhausted, skip retry).
 	 * @param bool     $alert         Whether a permanent failure raises its own alert. False when the caller reports it another way.
-	 * @return bool Whether the order's meta was saved. False when only the durable marker could be written, or not even that.
+	 * @return string What was saved: RECORDED_ON_ORDER when the order's meta is in the database,
+	 *                RECORDED_AS_BACKUP when only the durable marker is (the retry cron restores it),
+	 *                NOT_RECORDED when neither is.
 	 */
 	private function record_failure( $order, $error_message, $error_code = '', $permanent = false, $alert = true ) {
 		$skip_increment = $permanent || in_array( $error_code, array( 'kunaki_circuit_open', 'kunaki_credentials_invalid', 'kunaki_plugin_deactivated' ), true );
@@ -687,9 +739,18 @@ class Kunaki_Order_Fulfillment {
 			$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
 			$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
 		}
-		$saved = true;
+		$saved    = true;
+		$recorded = self::RECORDED_ON_ORDER;
 		try {
 			$order->save_meta_data();
+			// Checked by what the retry cron and the Failures page look for: a
+			// lost write of that one key hides the order from both.
+			$expected = ( $permanent || $exhausted )
+				? array( self::META_FULFILLMENT_EXHAUSTED => 'yes', self::META_FULFILLMENT_LAST_ERROR => $error_message )
+				: array( self::META_FULFILLMENT_ERROR => $error_message );
+			if ( ! static::saved_as( $order->get_id(), $expected ) ) {
+				throw new \RuntimeException( 'The failure was not in the database after saving.' );
+			}
 		} catch ( \Throwable $e ) {
 			$saved = false;
 			// Durable marker so retry_failed_orders() can still find this order.
@@ -709,15 +770,26 @@ class Kunaki_Order_Fulfillment {
 				}
 			}
 			global $wpdb;
+			$marker_option = '_kunaki_failed_' . $order->get_id();
 			$wpdb->query( $wpdb->prepare(
 				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
-				'_kunaki_failed_' . $order->get_id(),
+				$marker_option,
 				$marker_prefix . $error_message
 			) );
-			Kunaki_Logger::error( 'Failed to persist failure meta. Wrote durable failure marker.', array(
-				'order_id' => $order->get_id(),
-				'error'    => $e->getMessage(),
+			// Read back rather than trusting the insert's count: a marker an
+			// earlier failure left is there too, and the retry cron restores it.
+			$marker_found = null !== $wpdb->get_var( $wpdb->prepare(
+				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+				$marker_option
 			) );
+			$recorded     = $marker_found ? self::RECORDED_AS_BACKUP : self::NOT_RECORDED;
+			Kunaki_Logger::error(
+				$marker_found ? 'Failed to persist failure meta. Wrote durable failure marker.' : 'Failed to persist failure meta, and the durable failure marker could not be written either.',
+				array(
+					'order_id' => $order->get_id(),
+					'error'    => $e->getMessage(),
+				)
+			);
 		}
 
 		try {
@@ -737,7 +809,7 @@ class Kunaki_Order_Fulfillment {
 		// marker brings the order back as retrying, so it isn't out of retries
 		// yet: its eventual exhaustion notes and alerts then.
 		if ( ! $saved ) {
-			return false;
+			return $recorded;
 		}
 		if ( $exhausted ) {
 			$this->note_retries_exhausted( $order );
@@ -747,7 +819,7 @@ class Kunaki_Order_Fulfillment {
 		} elseif ( $exhausted ) {
 			self::notify_needs_attention( $order->get_id(), 'retries_exhausted', $error_message );
 		}
-		return true;
+		return self::RECORDED_ON_ORDER;
 	}
 
 	/**
@@ -1026,10 +1098,16 @@ class Kunaki_Order_Fulfillment {
 				$attempts = (int) $order->get_meta( self::META_FULFILLMENT_ATTEMPTS );
 				$order->update_meta_data( self::META_FULFILLMENT_ATTEMPTS, max( $attempts, 1 ) );
 			}
+			$expected = $permanent
+				? array( self::META_FULFILLMENT_EXHAUSTED => 'yes', self::META_FULFILLMENT_LAST_ERROR => $message )
+				: array( self::META_FULFILLMENT_ERROR => $message );
 			try {
 				$order->save_meta_data();
+				if ( ! static::saved_as( $order_id, $expected ) ) {
+					throw new \RuntimeException( 'The restored failure was not in the database after saving.' );
+				}
 			} catch ( \Throwable $_ ) {
-				// Still can't save — leave the marker for the next run.
+				// Still can't save, or the save didn't land — leave the marker for the next run.
 				continue;
 			}
 			$wpdb->delete( $wpdb->options, array( 'option_name' => $row->option_name ) );

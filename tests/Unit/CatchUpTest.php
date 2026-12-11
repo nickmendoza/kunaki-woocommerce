@@ -1272,6 +1272,8 @@ class CatchUpTest extends KunakiTestCase {
 			$test->transients_deleted[] = $key;
 			return true;
 		} );
+		// Read past the cache: after a save, to check that it landed.
+		Functions\when( 'clean_post_cache' )->justReturn();
 		Functions\when( 'wc_get_orders' )->alias( function ( $args ) use ( $test ) {
 			$test->queries[] = $args;
 			return $test->query_ids;

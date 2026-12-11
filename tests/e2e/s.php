@@ -634,6 +634,81 @@ case 'send_killed':
  foreach($was as $opt=>$v){ if(false===$v) delete_option($opt); else update_option($opt,$v); }
  if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
  break;
+case 'save_lost':
+ // A database write that fails returns false from $wpdb, and WooCommerce's save() and save_meta_data() carry on as if it
+ // had worked: nothing throws. A `query` filter returning '' stands in for that error, for the order meta key named in
+ // $GLOBALS['sl'], armed once Kunaki has answered the order request. The order's state must still be found: listed, held,
+ // or known to be sent, and never sent to Kunaki twice.
+ $gap=get_option('kunaki_wc_catch_up_last_gap'); delete_option('kunaki_wc_catch_up_last_gap');
+ $alert_opts=['kunaki_wc_alerts_enabled','kunaki_wc_alert_email_enabled','kunaki_wc_alert_email_address','kunaki_wc_alert_slack_enabled']; $was=array_map('get_option',array_combine($alert_opts,$alert_opts));
+ update_option('mock_kunaki_mode','ok'); delete_option('kunaki_wc_circuit_breaker');
+ foreach(wc_get_orders(['status'=>['processing'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ $GLOBALS['mails']=[];
+ add_filter('pre_wp_mail',function($r,$a){ if('ops@example.com'!==($a['to']??'')) return $r; $GLOBALS['mails'][]=$a; return true; },10,2);
+ update_option('kunaki_wc_alerts_enabled','yes'); update_option('kunaki_wc_alert_email_enabled','yes'); update_option('kunaki_wc_alert_email_address','ops@example.com'); update_option('kunaki_wc_alert_slack_enabled','no');
+ $alert_jobs=fn()=>as_get_scheduled_actions(['hook'=>'kunaki_wc_send_alert','status'=>'pending','per_page'=>-1],'ids');
+ foreach($alert_jobs() as $a) ActionScheduler::store()->cancel_action($a);
+ $run_alerts=function() use($alert_jobs){ foreach($alert_jobs() as $a) ActionScheduler::runner()->process_action($a,'stage'); };
+ // The fault: key (a quoted meta key, or a prefix), once (disarm after the first hit), backup (the backup failure record's insert fails too).
+ $GLOBALS['sl']=null; $GLOBALS['sl_reject']=false;
+ add_filter('query',function($q){
+  $f=&$GLOBALS['sl']; if(!$f||empty($f['armed'])||!preg_match('/^\s*(INSERT|UPDATE)/i',$q)) return $q;
+  if((false!==strpos($q,'postmeta')||false!==strpos($q,'wc_orders_meta'))&&false!==strpos($q,$f['key'])){ $f['hits']=($f['hits']??0)+1; if(!empty($f['once'])) $f['armed']=false; return ''; }
+  if(!empty($f['backup'])&&false!==strpos($q,"'_kunaki_failed_")) return '';
+  return $q; });
+ // Kunaki turns the order away (after the mock, which would accept it), and the answer arms the fault.
+ add_filter('pre_http_request',function($r,$a,$u){
+  if(false===strpos($u,'kunaki.com')||false===strpos((string)($a['body']??''),'<Order>')) return $r;
+  if($GLOBALS['sl']&&!empty($GLOBALS['sl']['on_answer'])) $GLOBALS['sl']['armed']=true;
+  return $GLOBALS['sl_reject'] ? ['headers'=>[],'body'=>'<Response><ErrorCode>500</ErrorCode><ErrorText>Invalid product</ErrorText></Response>','response'=>['code'=>200,'message'=>'OK'],'cookies'=>[],'filename'=>null] : $r; },99,3);
+ $fresh=function($id){ WC_Cache_Helper::invalidate_cache_group('orders'); clean_post_cache($id); return wc_get_order($id); };
+ $listed=function($id){ return in_array($id,array_map(fn($o)=>$o->get_id(),(new Kunaki_Retry_Queue())->get_failed_orders()),true); };
+ $row=function($n){ global $wpdb; return $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name=%s",$n)); };
+ $sent=function(){ global $wpdb; $log=maybe_unserialize($wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name='mock_kunaki_log'")); return count(array_filter((array)$log,fn($b)=>false!==strpos($b,'<Order>'))); };
+ $uncache=function(){ wp_cache_delete('mock_kunaki_log','options'); wp_cache_delete('notoptions','options'); };
+ $cron=function() use($uncache){ $uncache(); WC_Cache_Helper::invalidate_cache_group('orders'); do_action('kunaki_wc_retry_failed_orders'); };
+ $run_job=function($id) use($uncache){ $uncache(); $q=as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','args'=>['order_id'=>$id],'per_page'=>-1],'ids'); if($q) ActionScheduler::runner()->process_action((int)reset($q),'stage'); return (bool)$q; };
+ // An admin puts the order on hold and back to Processing, which queues its submission again.
+ $toggle=function($id) use($fresh,$run_job){ $fresh($id)->update_status('on-hold'); $fresh($id)->update_status('processing'); return $run_job($id); };
+ $alerted=function($id){ $s="Check Kunaki for order #{$id}"; $m=array_values(array_filter($GLOBALS['mails'],fn($m)=>$s===substr($m['subject'],-strlen($s)))); return 1===count($GLOBALS['mails']) && 1===count($m); };
+ $why=function($id) use($fresh,$listed,$row,$sent){ $o=$fresh($id); $m=[]; foreach($o->get_meta_data() as $d) if(0===strpos($d->key,'_kunaki')) $m[$d->key]=is_string($d->value)?substr($d->value,0,70):$d->value;
+  return ['sent'=>$sent(),'meta'=>$m,'listed'=>$listed($id),'sending'=>$row("_kunaki_sending_$id"),'failed'=>$row("_kunaki_failed_$id"),'submitted'=>$row("_kunaki_submitted_$id"),'fault'=>$GLOBALS['sl'],'mails'=>array_map(fn($m)=>$m['subject'],$GLOBALS['mails'])]; };
+ $is_held=function($id) use($fresh,$listed){ $o=$fresh($id); return $listed($id) && 'exhausted'===Kunaki_Order_Fulfillment::get_failure_state($o); };
+ // Whether the fault was hit: a check that passes without it proves nothing.
+ $hits=function(){ return !empty($GLOBALS['sl']['hits']); };
+ delete_option('mock_kunaki_log');
+ $send=function($fault,$reject=false) use($ids,$run_job){ $GLOBALS['mails']=[]; $GLOBALS['sl']=$fault+['on_answer'=>true]; $GLOBALS['sl_reject']=$reject;
+  $id=mk($ids['disc'],0,'processing'); $run_job($id); $GLOBALS['sl']['armed']=false; $GLOBALS['sl']['on_answer']=false; $GLOBALS['sl_reject']=false; return $id; };
+ // 1. Kunaki turns a new order away, and the write of the message the retry cron looks for is lost.
+ $before=$sent(); $a=$send(['key'=>"'_kunaki_fulfillment_error'"],true); $hit=$hits(); $cron(); $run_alerts(); $o=$fresh($a);
+ t('save lost: a turned-away order whose failure message is lost is restored and listed, retrying', $hit && $listed($a) && 'retrying'===Kunaki_Order_Fulfillment::get_failure_state($o) && 'Invalid product'===$o->get_meta('_kunaki_fulfillment_error') && !$row("_kunaki_sending_$a") && !$row("_kunaki_failed_$a") && 1===$sent()-$before && !$GLOBALS['mails'], [$hit,$why($a)]);
+ // 2. The same, with every failure write and the backup failure record lost: nothing records Kunaki's answer, so the send
+ // record stays, and the next retry cron run holds the order with one alert, like a send that died.
+ $before=$sent(); $b=$send(['key'=>'_kunaki_fulfillment','backup'=>true],true); $hit=$hits();
+ $kept=(bool)$row("_kunaki_sending_$b"); $cron(); $run_alerts();
+ t('save lost: a turned-away order whose failure and backup are both lost keeps its send record, then is held with one alert', $hit && $kept && $is_held($b) && $alerted($b) && !$row("_kunaki_sending_$b") && 1===$sent()-$before, [$kept,$why($b)]);
+ // 3. Kunaki answers success with no order ID, and the hold's writes are lost: the send record stays, and the next cron run holds it.
+ $before=$sent(); update_option('mock_kunaki_mode','no_id'); $c=$send(['key'=>'_kunaki_fulfillment']); $hit=$hits(); update_option('mock_kunaki_mode','ok');
+ $kept=(bool)$row("_kunaki_sending_$c"); $cron(); $run_alerts();
+ t('save lost: a success with no order ID whose hold is lost keeps its send record, then is held with one alert', $hit && $kept && $is_held($c) && $alerted($c) && !$row("_kunaki_sending_$c") && 1===$sent()-$before, [$kept,$why($c)]);
+ // 4. Kunaki accepts the order, and every write of "sent" is lost in that request: the backup sent record keeps Kunaki's ID,
+ // and the next send restores the order instead of sending it again.
+ $before=$sent(); $d=$send(['key'=>"'_kunaki_submitted'"]); $hit=$hits(); $backup=$row("_kunaki_submitted_$d"); $toggle($d); $o=$fresh($d);
+ t('save lost: an accepted order whose "sent" write is always lost is restored from its backup, not sent again', $hit && $backup && 'yes'===$o->get_meta('_kunaki_submitted') && $backup===$o->get_meta('_kunaki_order_id') && !$row("_kunaki_submitted_$d") && 1===$sent()-$before, [$backup,$why($d)]);
+ // 5. The same write lost once: saved again in the same request, so no backup record is needed.
+ $before=$sent(); $e=$send(['key'=>"'_kunaki_submitted'",'once'=>true]); $hit=$hits(); $backup=$row("_kunaki_submitted_$e"); $o=$fresh($e); $marked='yes'===$o->get_meta('_kunaki_submitted'); $toggle($e);
+ t('save lost: an accepted order whose "sent" write is lost once is marked sent in the same request, and not sent again', $hit && $marked && !$backup && 1===$sent()-$before, [$marked,$backup,$why($e)]);
+ // 6. The backup sent record is restored, and that save is lost once: the backup stays, and the next send restores it.
+ $before=$sent(); $GLOBALS['mails']=[]; $f=mk($ids['disc'],0,'processing'); global $wpdb;
+ $wpdb->insert($wpdb->options,['option_name'=>"_kunaki_submitted_$f",'option_value'=>'KUNBACKUP','autoload'=>'no']);
+ $GLOBALS['sl']=['key'=>"'_kunaki_submitted'",'once'=>true,'armed'=>true]; $run_job($f); $hit=$hits(); $GLOBALS['sl']=null;
+ $backup=$row("_kunaki_submitted_$f"); $toggle($f); $o=$fresh($f);
+ t('save lost: a restore from the backup sent record whose save is lost keeps the backup, and the next send restores it', $hit && 'KUNBACKUP'===$backup && 'yes'===$o->get_meta('_kunaki_submitted') && 'KUNBACKUP'===$o->get_meta('_kunaki_order_id') && !$row("_kunaki_submitted_$f") && 0===$sent()-$before, [$backup,$why($f)]);
+ global $wpdb; t('save lost: no send record is left behind', 0===(int)$wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE '\\_kunaki\\_sending\\_%'"));
+ foreach([$a,$b,$c,$d,$e,$f] as $x) $fresh($x)->update_status('cancelled');
+ foreach($was as $opt=>$v){ if(false===$v) delete_option($opt); else update_option($opt,$v); }
+ if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
+ break;
 case 'double_retry':
  // The retry cron loads its whole batch first. An admin clicks Retry on an order in that batch (process B, a separate `wp`
  // process with its own memory), which sends it and releases the lock before the cron reaches it. The cron's cached copy

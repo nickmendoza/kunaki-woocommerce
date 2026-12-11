@@ -67,7 +67,10 @@ class RetryQueueTest extends KunakiTestCase {
 
 	protected function set_up() {
 		parent::set_up();
-		$this->fulfillment = new Kunaki_Order_Fulfillment();
+		$this->fulfillment = new FulfillmentWithReadBack();
+
+		FulfillmentWithReadBack::$read_back = null;
+		FulfillmentWithReadBack::$asked     = array();
 
 		// handle_order_processing() clears the order's cache before its re-check.
 		Functions\when( 'clean_post_cache' )->justReturn();
@@ -101,6 +104,7 @@ class RetryQueueTest extends KunakiTestCase {
 	}
 
 	public function test_record_failure_sets_error_meta() {
+		$this->saves_land();
 		$order = $this->create_submittable_order();
 
 		Functions\expect( 'get_post_meta' )->with( 42, '_kunaki_product_id', true )->andReturn( 'PXZZ111111' );
@@ -133,6 +137,7 @@ class RetryQueueTest extends KunakiTestCase {
 	}
 
 	public function test_successful_submission_clears_failure_meta() {
+		$this->saves_land();
 		$order = $this->create_full_order_mock( 'PXZZ111111' );
 
 		Functions\expect( 'wp_remote_post' )->once()
@@ -156,6 +161,7 @@ class RetryQueueTest extends KunakiTestCase {
 	}
 
 	public function test_attempt_counter_increments_on_repeated_failure() {
+		$this->saves_land();
 		$order = $this->create_full_order_mock( 'PXZZ111111' );
 
 		// Simulate a transient API failure (non-permanent).
@@ -1407,5 +1413,15 @@ class RetryQueueTest extends KunakiTestCase {
 		$wpdb->shouldReceive( 'esc_like' )->andReturnUsing( function ( $text ) { return $text; } );
 
 		$GLOBALS['wpdb'] = $wpdb;
+	}
+
+	/**
+	 * This test's saves land. Its order is built from strict mocks, which can't
+	 * be read back after a save, so the read-back is answered yes.
+	 */
+	private function saves_land() {
+		FulfillmentWithReadBack::$read_back = function () {
+			return true;
+		};
 	}
 }
