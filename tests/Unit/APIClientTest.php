@@ -399,6 +399,38 @@ class APIClientTest extends KunakiTestCase {
 		$this->assertSame( 'https://kunaki.com/ProductImage.ASP?T=I&ST=FO&PID=PXZZ111111', $url );
 	}
 
+	public function test_the_saved_password_is_decrypted_for_the_request() {
+		// get_option() returns it as stored, encrypted. Sent like that, Kunaki
+		// would turn away every order.
+		Functions\when( 'wp_salt' )->justReturn( 'test-salt' );
+		Functions\when( 'delete_option' )->justReturn( true );
+		$stored = kunaki_wc_encrypt_password( 'S3cret-Pw' );
+		$this->assertStringNotContainsString( 'S3cret', $stored );
+
+		Functions\when( 'get_option' )->alias( function ( $key, $default = '' ) use ( $stored ) {
+			$saved = array( 'kunaki_wc_user_id' => 'me@test.com', 'kunaki_wc_password' => $stored, 'kunaki_wc_debug_log' => 'no' );
+			return $saved[ $key ] ?? $default;
+		} );
+		Functions\when( 'wc_get_logger' )->justReturn( Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing() );
+		Functions\when( 'update_option' )->justReturn( true );
+
+		$captured_body = null;
+		$answer        = '<Response><ErrorCode>0</ErrorCode><OrderId>X</OrderId><OrderStatus>PENDING</OrderStatus><TrackingType>NA</TrackingType><TrackingId>NA</TrackingId></Response>';
+		Functions\expect( 'wp_remote_post' )->once()
+			->andReturnUsing( function ( $url, $args ) use ( &$captured_body, $answer ) {
+				$captured_body = $args['body'];
+				return array( 'body' => $answer );
+			} );
+		Functions\expect( 'wp_remote_retrieve_response_code' )->andReturn( 200 );
+		Functions\expect( 'wp_remote_retrieve_body' )->andReturn( $answer );
+
+		$client = new Kunaki_API_Client();
+		$client->get_order_status( 'X' );
+
+		$this->assertStringContainsString( '<UserId>me@test.com</UserId>', $captured_body );
+		$this->assertStringContainsString( '<Password>S3cret-Pw</Password>', $captured_body );
+	}
+
 	public function test_submit_order_xml_contains_credentials() {
 		$captured_body = null;
 		$this->mock_logger();

@@ -69,9 +69,11 @@ require_once __DIR__ . '/includes/class-kunaki-catch-up.php';
 // run this filter, so WP-CLI and imports are checked too.
 add_filter( 'sanitize_option_kunaki_wc_alert_slack_webhook', array( 'Kunaki_Alerts', 'validate_webhook_option' ) );
 
-// Register password encrypt/decrypt filters early so they're active in all contexts.
-add_filter( 'pre_update_option_kunaki_wc_password', 'kunaki_wc_encrypt_password', 10, 1 );
-add_filter( 'option_kunaki_wc_password', 'kunaki_wc_decrypt_password', 10, 1 );
+// The password is encrypted as it is saved, in every context. Nothing decrypts
+// it as the option is read: get_option() returns the stored, encrypted value,
+// so a REST route, an export or anything else that reads options gets nothing
+// it can use. The plugin reads it with kunaki_wc_get_password().
+add_filter( 'pre_update_option_kunaki_wc_password', 'kunaki_wc_encrypt_password', 10, 2 );
 
 // Server-side clamping for numeric settings (HTML min/max is client-side only).
 function kunaki_wc_clamp_option( $value, $min, $max, $default ) {

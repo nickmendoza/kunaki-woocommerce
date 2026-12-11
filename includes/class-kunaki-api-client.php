@@ -47,7 +47,7 @@ class Kunaki_API_Client {
 
 	public function __construct( $user_id = '', $password = '', $mode = '', $circuit_breaker = null ) {
 		$this->user_id         = $user_id ?: get_option( 'kunaki_wc_user_id', '' );
-		$this->password        = $password ?: get_option( 'kunaki_wc_password', '' );
+		$this->password        = $password ?: kunaki_wc_get_password();
 		$this->mode            = $mode ?: get_option( 'kunaki_wc_mode', 'TEST' );
 		$this->circuit_breaker = $circuit_breaker ?: new Kunaki_Circuit_Breaker();
 	}
