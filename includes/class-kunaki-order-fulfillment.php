@@ -1009,12 +1009,14 @@ class Kunaki_Order_Fulfillment {
 
 		if ( null !== $chosen ) {
 			try {
+				// Escaped: both are as Kunaki sent them, and WooCommerce prints an
+				// order note with links and images left in.
 				$order->add_order_note(
 					sprintf(
 						/* translators: 1: shipping option name, 2: delivery time, 3: price */
 						__( 'No Kunaki shipping option was chosen for this order at checkout. Sending it with the cheapest Kunaki option for its address: %1$s (%2$s), Kunaki price %3$s.', 'kunaki-woocommerce' ),
-						$chosen['description'],
-						$chosen['delivery_time'],
+						esc_html( $chosen['description'] ),
+						esc_html( $chosen['delivery_time'] ),
 						number_format( (float) $chosen['price'], 2, '.', '' )
 					),
 					false

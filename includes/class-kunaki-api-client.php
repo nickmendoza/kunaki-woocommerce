@@ -342,8 +342,9 @@ class Kunaki_API_Client {
 	 * value is stored or shown.
 	 *
 	 * Not for a shipping option's description or delivery time. The
-	 * description is sent back to Kunaki with the order and has to match, and
-	 * WooCommerce strips markup from both where it shows them.
+	 * description is sent back to Kunaki with the order and has to match.
+	 * WooCommerce strips markup from both where it shows the rate to a
+	 * shopper, and Kunaki_Order_Fulfillment escapes both in its order note.
 	 *
 	 * @param mixed $value An element of the parsed answer.
 	 * @return string

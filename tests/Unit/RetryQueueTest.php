@@ -928,6 +928,36 @@ class RetryQueueTest extends KunakiTestCase {
 		$this->assertStringContainsString( 'Sending it with the cheapest Kunaki option for its address: USPS First Class Mail (2-5 business days), Kunaki price 6.29.', $notes );
 	}
 
+	public function test_the_retry_note_shows_kunakis_name_and_delivery_time_for_the_option_as_text() {
+		// WooCommerce prints an order note on the order screen with links and
+		// images left in, so markup in either would be shown as markup.
+		$name = 'USPS First Class Mail<img src=x onerror=alert(1)>';
+		$time = '2-5 business days <a href="https://evil.example/pay">confirm your card</a>';
+
+		$this->create_retry_order( self::HELD_WITHOUT_SHIPPING );
+		// Escaped in the XML, so the parser hands back real markup.
+		$this->shipping_response = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText>'
+			. '<Option><Description>' . htmlspecialchars( $name, ENT_XML1 ) . '</Description><DeliveryTime>' . htmlspecialchars( $time, ENT_XML1 ) . '</DeliveryTime><Price>6.29</Price></Option>'
+			. '</Response>';
+
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+
+		$note = implode( "\n", array_filter( $this->notes, function ( $note ) {
+			return false !== strpos( $note, 'Sending it with the cheapest Kunaki option' );
+		} ) );
+		$this->assertStringContainsString(
+			'USPS First Class Mail&lt;img src=x onerror=alert(1)&gt; (2-5 business days &lt;a href=&quot;https://evil.example/pay&quot;&gt;confirm your card&lt;/a&gt;), Kunaki price 6.29.',
+			$note
+		);
+		$this->assertStringNotContainsString( '<img', $note );
+		$this->assertStringNotContainsString( '<a ', $note );
+
+		// The name goes back to Kunaki with the order and has to match, so it
+		// is kept and sent exactly as it came.
+		$this->assertSame( $name, $this->meta['_kunaki_chosen_shipping'] );
+		$this->assertStringContainsString( '<ShippingDescription>' . esc_xml( $name ) . '</ShippingDescription>', $this->requests[1] );
+	}
+
 	public function test_retry_keeps_the_first_of_two_equally_cheap_options() {
 		$this->create_retry_order( self::HELD_WITHOUT_SHIPPING );
 		$this->shipping_response = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText>'
