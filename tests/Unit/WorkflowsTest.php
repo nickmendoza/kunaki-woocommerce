@@ -3,7 +3,8 @@
 namespace Kunaki\Tests\Unit;
 
 /**
- * The two GitHub workflows (.github/workflows/ci.yml and release.yml).
+ * The GitHub workflows (.github/workflows/): ci.yml and release.yml today,
+ * and any that is added.
  *
  * release.yml runs only when a tag is pushed, with a token that may write to
  * the repository, and what it builds is offered to every store as an update.
@@ -13,6 +14,7 @@ namespace Kunaki\Tests\Unit;
 class WorkflowsTest extends KunakiTestCase {
 
 	use BuildsPluginFolders;
+	use ReadsWorkflows;
 
 	protected function tear_down() {
 		$this->delete_builds();
@@ -38,11 +40,17 @@ class WorkflowsTest extends KunakiTestCase {
 		}
 	}
 
+	/**
+	 * Every workflow in the folder, not the two there are today: one that is
+	 * added later is held to the same rules without being named here.
+	 */
 	public function provide_workflows() {
-		return array(
-			'ci.yml'      => array( 'ci.yml' ),
-			'release.yml' => array( 'release.yml' ),
-		);
+		$workflows = array();
+		foreach ( $this->workflow_files() as $file ) {
+			$workflows[ $file ] = array( $file );
+		}
+
+		return $workflows;
 	}
 
 	public function test_a_release_runs_only_commits_that_ci_runs_too() {
@@ -71,6 +79,32 @@ class WorkflowsTest extends KunakiTestCase {
 		$this->assertSame( 1, preg_match( '/^permissions:\n  contents: read\n(?! )/m', $ci ) );
 		// The only block: one inside a job would replace it for that job.
 		$this->assertSame( 1, substr_count( $ci, 'permissions:' ) );
+	}
+
+	/**
+	 * @dataProvider provide_workflows
+	 */
+	public function test_only_the_release_is_given_a_token_that_can_write( $file ) {
+		$workflow = $this->workflow( $file );
+
+		// Said in the workflow, not left to the repository's setting. One
+		// block, at the top, so that it holds for every job.
+		$this->assertSame( 1, substr_count( $workflow, 'permissions:' ), $file . ' has to say once, at the top, what its token may do.' );
+		$this->assertSame(
+			1,
+			preg_match( '/^permissions:\n((?:  \S.*\n)+)(?! )/m', $workflow, $match ),
+			$file . ' has to list what its token may do, one permission to a line under "permissions:".'
+		);
+		$granted = array_map( 'trim', explode( "\n", trim( $match[1] ) ) );
+
+		if ( 'release.yml' === $file ) {
+			// It publishes the release, and that is all it may do.
+			$this->assertSame( array( 'contents: write' ), $granted );
+			return;
+		}
+		foreach ( $granted as $permission ) {
+			$this->assertMatchesRegularExpression( '/^[a-z-]+: (read|none)$/', $permission, $file . ' is not the release, so its token may not write.' );
+		}
 	}
 
 	public function test_the_release_checkout_does_not_keep_the_token_that_can_write() {
@@ -113,11 +147,37 @@ class WorkflowsTest extends KunakiTestCase {
 		$this->assertSame( array(), array_values( preg_grep( '#^kunaki-woocommerce/tests(/|$)#', $packed ) ) );
 	}
 
-	// ── Helpers ────────────────────────────────────────────────────────
+	// ── That a step is run whole ───────────────────────────────────────
 
-	private function workflow( $file ) {
-		return (string) file_get_contents( $this->root() . '/.github/workflows/' . $file );
+	public function test_a_steps_script_is_read_to_its_end_blank_lines_included() {
+		// The build and publish steps are run by these tests. Read only up to
+		// a blank line, whatever came after it would never be run here.
+		$workflow = "    steps:\n"
+			. "      - name: A step\n"
+			. "        run: |\n"
+			. "          one\n"
+			. "\n"
+			. "          if two; then\n"
+			. "            three\n"
+			. "          fi\n"
+			. "   \n"
+			. "          four\n"
+			. "        env:\n"
+			. "          TAG: v1\n"
+			. "\n"
+			. "      - name: The last step\n"
+			. "        run: |\n"
+			. "          five\n"
+			. "\n"
+			. "          six";
+
+		$this->assertSame( "one\n\nif two; then\n  three\nfi\n   \nfour\n", $this->step_script( $workflow, 'A step' ) );
+		// To the end of the file, with or without a line break there.
+		$this->assertSame( "five\n\nsix", $this->step_script( $workflow, 'The last step' ) );
+		$this->assertSame( "five\n\nsix\n", $this->step_script( $workflow . "\n", 'The last step' ) );
 	}
+
+	// ── Helpers ────────────────────────────────────────────────────────
 
 	/**
 	 * What follows "uses:" on each line that has one, comment included.
@@ -158,8 +218,7 @@ class WorkflowsTest extends KunakiTestCase {
 	 * @return string[] The path of every entry in the ZIP.
 	 */
 	private function pack( array $files ) {
-		$this->assertSame( 1, preg_match( '/- name: Build release ZIP\n {8}run: \|\n((?: {10}.*\n)+)/', $this->workflow( 'release.yml' ), $match ), 'The build step is no longer a "run: |" block.' );
-		$script = (string) preg_replace( '/^ {10}/m', '', $match[1] );
+		$script = $this->step_script( $this->workflow( 'release.yml' ), 'Build release ZIP' );
 
 		$work           = sys_get_temp_dir() . '/kunaki-pack-' . uniqid( '', true );
 		$this->builds[] = $work;
