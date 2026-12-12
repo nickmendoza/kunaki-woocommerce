@@ -3,6 +3,13 @@ defined( 'ABSPATH' ) || exit;
 
 class Kunaki_Settings extends WC_Settings_Page {
 
+	/**
+	 * Options that hold a secret. WooCommerce's REST API doesn't list them.
+	 *
+	 * @var string[]
+	 */
+	const KEPT_OUT_OF_REST_API = array( 'kunaki_wc_password', 'kunaki_wc_alert_slack_webhook' );
+
 	/** @var bool Whether the Slack webhook URL submitted in this save was refused. */
 	private $slack_url_refused = false;
 
@@ -14,6 +21,39 @@ class Kunaki_Settings extends WC_Settings_Page {
 
 		add_filter( 'woocommerce_admin_settings_sanitize_option_kunaki_wc_password', array( $this, 'keep_password_when_blank' ) );
 		add_filter( 'woocommerce_admin_settings_sanitize_option_kunaki_wc_alert_slack_webhook', array( $this, 'note_refused_slack_url' ) );
+		// Last, after WooCommerce has filled the list at priority 10.
+		add_filter( 'woocommerce_settings-' . $this->id, array( $this, 'keep_secrets_out_of_rest_api' ), PHP_INT_MAX );
+	}
+
+	/**
+	 * Leave the password and the Slack webhook URL out of the settings
+	 * WooCommerce offers through its REST API.
+	 *
+	 * WooCommerce registers every field of a settings page there, and answers
+	 * with each option's saved value read from the database, to anyone who may
+	 * manage WooCommerce and to any API key of theirs, a read-only key
+	 * included, from /wc/v3/settings/kunaki (and /wc/v2 and /wc-analytics).
+	 * The blank 'value' on the password field below only covers the settings
+	 * screen. The webhook URL is shown on that screen, but a key handed to
+	 * another service should not read it: whoever holds it can post to the
+	 * store's Slack channel.
+	 *
+	 * Taken off the list, neither can be set there. The settings screen still
+	 * sets both, and so do `wp option update kunaki_wc_password` and
+	 * `wp option update kunaki_wc_alert_slack_webhook`.
+	 *
+	 * @param mixed $settings The page's settings as WooCommerce registered them.
+	 * @return mixed
+	 */
+	public function keep_secrets_out_of_rest_api( $settings ) {
+		if ( ! is_array( $settings ) ) {
+			return $settings;
+		}
+
+		// Re-indexed: the controller returns this as a JSON list.
+		return array_values( array_filter( $settings, function ( $setting ) {
+			return ! is_array( $setting ) || ! in_array( $setting['id'] ?? '', self::KEPT_OUT_OF_REST_API, true );
+		} ) );
 	}
 
 	/**
@@ -87,7 +127,7 @@ class Kunaki_Settings extends WC_Settings_Page {
 				'desc'     => __( 'Your Kunaki account password. For security it is never shown here. Leave blank to keep the saved password.', 'kunaki-woocommerce' ),
 				'id'       => 'kunaki_wc_password',
 				'type'     => 'password',
-				// Never send the decrypted password to the browser.
+				// Never send the saved password to the browser, encrypted or not.
 				'value'    => '',
 				'default'  => '',
 				'desc_tip' => true,

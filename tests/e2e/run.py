@@ -1,4 +1,4 @@
-import html,json,re,subprocess,sys,urllib.parse,urllib.request,http.cookiejar,time,concurrent.futures as cf
+import base64,html,json,re,subprocess,sys,urllib.parse,urllib.request,http.cookiejar,time,concurrent.futures as cf
 B='http://127.0.0.1:18088'; R=[]
 def wp(*a,env=None):
     cmd=['docker','exec','-e','WORDPRESS_DEBUG=1']+sum([['-e',f'{k}={v}'] for k,v in (env or {}).items()],[])+['-i','kunakistaging-cli-1','wp']+list(a)
@@ -90,10 +90,10 @@ def admin():
     non=re.search(r'name="_wpnonce" value="([^"]+)"',h).group(1)
     F={'_wpnonce':non,'save':'Save changes','kunaki_wc_user_id':'pub@example.test','kunaki_wc_mode':'TEST','kunaki_wc_sync_interval':'15','kunaki_wc_max_retries':'3','kunaki_wc_circuit_threshold':'5','kunaki_wc_circuit_cooldown':'5','_wp_http_referer':'/wp-admin/admin.php?page=wc-settings&tab=kunaki'}
     b.open(urllib.request.Request(U,data=urllib.parse.urlencode({**F,'kunaki_wc_password':''}).encode()),timeout=60).read()
-    t('saving blank keeps password',wp('eval','echo get_option("kunaki_wc_password");')=='S3cret-Stage-Pw!',wp('eval','echo get_option("kunaki_wc_password");'))
+    t('saving blank keeps password',wp('eval','echo kunaki_wc_get_password();')=='S3cret-Stage-Pw!',wp('eval','echo kunaki_wc_get_password();'))
     h=b.open(U,timeout=60).read().decode(); non=re.search(r'name="_wpnonce" value="([^"]+)"',h).group(1); F['_wpnonce']=non
     b.open(urllib.request.Request(U,data=urllib.parse.urlencode({**F,'kunaki_wc_password':'New<Pw>%41 x'}).encode()),timeout=60).read()
-    t('new password saved intact (special chars)',wp('eval','echo get_option("kunaki_wc_password");')=='New<Pw>%41 x',wp('eval','echo get_option("kunaki_wc_password");'))
+    t('new password saved intact (special chars)',wp('eval','echo kunaki_wc_get_password();')=='New<Pw>%41 x',wp('eval','echo kunaki_wc_get_password();'))
     wp('option','update','kunaki_wc_password','S3cret-Stage-Pw!')
     E=B+f'/wp-admin/post.php?post={ids["album"]}&action=edit'; h=b.open(E,timeout=60).read().decode()
     ln=re.search(r'load_variations_nonce["\']?:\s*["\']([^"\']+)',h); sn=re.search(r'save_variations_nonce["\']?:\s*["\']([^"\']+)',h)
@@ -119,6 +119,56 @@ def admin():
     h=save({**ON,'kunaki_wc_alert_slack_webhook':'https://hooks.slack.com/services/T0/B0/X0'})
     t('valid Slack URL saves with no warning',REFUSED not in h and MISSING not in h and hook()=='https://hooks.slack.com/services/T0/B0/X0',hook())
     h=save({'kunaki_wc_alert_slack_enabled':'1','kunaki_wc_alert_slack_webhook':''}); t('no Slack warning while alerts are off',REFUSED not in h and MISSING not in h and hook()=='',hook())
+def rest_api():
+    # WooCommerce lists every settings page in its REST API, with each option's saved value. Asked for here the way a
+    # connected service would: over HTTP, with a read-only API key that belongs to a Shop Manager.
+    print('--- REST API: the saved Kunaki password and Slack webhook URL are not offered')
+    PW='S3cret-Stage-Pw!'; t('the password is saved before the REST checks',wp('eval','echo kunaki_wc_get_password();')==PW)
+    # Looked for by its last part: in a JSON answer the slashes of the URL are escaped.
+    TOKEN='e2eSecretToken'; HOOK='https://hooks.slack.com/services/T0E2E/B0E2E/'+TOKEN; wp('option','update','kunaki_wc_alert_slack_webhook',HOOK); t('a Slack webhook URL is saved before the REST checks',wp('option','get','kunaki_wc_alert_slack_webhook')==HOOK)
+    key=wp('eval','global $wpdb; $u=username_exists("e2emanager"); if(!$u) $u=wp_insert_user(["user_login"=>"e2emanager","user_pass"=>wp_generate_password(),"user_email"=>"manager@example.test","role"=>"shop_manager"]); $ck="ck_".wc_rand_hash(); $cs="cs_".wc_rand_hash(); $wpdb->insert($wpdb->prefix."woocommerce_api_keys",["user_id"=>$u,"description"=>"e2e read-only","permissions"=>"read","consumer_key"=>wc_api_hash($ck),"consumer_secret"=>$cs,"truncated_key"=>substr($ck,-7)]); echo "$ck:$cs";')
+    o=urllib.request.build_opener() # No cookies: the logged-in admin must not be who answers.
+    def get(p,auth=True,k=None):
+        # WooCommerce only takes an API key this way over HTTPS, and the image's wp-config.php goes by this header.
+        h={'X-Forwarded-Proto':'https'}
+        if auth: h['Authorization']='Basic '+base64.b64encode((k or key).encode()).decode()
+        try: r=o.open(urllib.request.Request(B+'/wp-json'+p,headers=h),timeout=60); return r.status,r.read().decode()
+        except urllib.error.HTTPError as e: return e.code,e.read().decode()
+    # So that a 404 below can only mean "not offered", not "key not accepted".
+    c,body=get('/wc/v3/settings/general'); t('the read-only key is accepted: WooCommerce\'s own settings are listed',c==200 and 'woocommerce_default_country' in body,(c,body[:200]))
+    for v in ('v3','v2'):
+        c,body=get(f'/wc/{v}/settings/kunaki'); L=json.loads(body) if c==200 else []; got=[x.get('id') for x in L] if isinstance(L,list) else []
+        t(f'{v}: the Kunaki settings are listed, without the password',c==200 and 'kunaki_wc_user_id' in got and 'kunaki_wc_password' not in got,(c,got or body[:200]))
+        t(f'{v}: the saved password is not in that list',PW not in body)
+        t(f'{v}: nor is the Slack webhook URL, by name or by value','kunaki_wc_alert_slack_webhook' not in got and 'kunaki_wc_alert_slack_enabled' in got and TOKEN not in body,got)
+        c,body=get(f'/wc/{v}/settings/kunaki/kunaki_wc_password'); t(f'{v}: asking for the password setting by name finds nothing',c==404 and PW not in body,(c,body[:200]))
+        c,body=get(f'/wc/{v}/settings/kunaki/kunaki_wc_alert_slack_webhook'); t(f'{v}: asking for the Slack webhook URL by name finds nothing',c==404 and TOKEN not in body,(c,body[:200]))
+    # Every route that lists a settings page, in whichever API versions this WooCommerce has.
+    idx=json.loads(o.open(B+'/wp-json/',timeout=60).read()); pats=sorted(r for r in idx.get('routes',{}) if re.search(r'/settings/\(\?P<group',r) and not r.endswith('/batch'))
+    t('the routes that list a settings page were found (v2 and v3 at least)',sum(r.startswith(('/wc/v2/','/wc/v3/')) for r in pats)>=4,pats)
+    leaks=[]
+    for r in pats:
+        for sid in ('kunaki_wc_password','kunaki_wc_alert_slack_webhook'):
+            p=re.sub(r'\(\?P<group\w*>[^)]*\)','kunaki',r,count=1); p=re.sub(r'\(\?P<\w+>[^)]*\)',sid,p); body=get(p)[1]
+            if PW in body or TOKEN in body: leaks.append(p)
+    t('neither the saved password nor the Slack webhook URL is in any answer from them',not leaks,leaks)
+    c,body=get('/wc/v3/settings/kunaki',auth=False); t('without a key the settings are refused',c==401 and PW not in body,(c,body[:120]))
+    # Off the list, the password can't be set there either. A key that may write changes another setting, and gets "not found" for this one.
+    rw=wp('eval','global $wpdb; $ck="ck_".wc_rand_hash(); $cs="cs_".wc_rand_hash(); $wpdb->insert($wpdb->prefix."woocommerce_api_keys",["user_id"=>1,"description"=>"e2e read-write","permissions"=>"read_write","consumer_key"=>wc_api_hash($ck),"consumer_secret"=>$cs,"truncated_key"=>substr($ck,-7)]); echo "$ck:$cs";')
+    def put(p,d):
+        h={'X-Forwarded-Proto':'https','Content-Type':'application/json','Authorization':'Basic '+base64.b64encode(rw.encode()).decode()}
+        try: r=o.open(urllib.request.Request(B+'/wp-json'+p,method='PUT',data=json.dumps(d).encode(),headers=h),timeout=60); return r.status,r.read().decode()
+        except urllib.error.HTTPError as e: return e.code,e.read().decode()
+    c,body=put('/wc/v3/settings/kunaki/kunaki_wc_max_retries',{'value':'3'}); t('a key that may write can change another Kunaki setting',c==200,(c,body[:200]))
+    c,body=put('/wc/v3/settings/kunaki/kunaki_wc_password',{'value':'Changed-Over-REST'}); t('but the password is not found there to change',c==404,(c,body[:200]))
+    t('and the saved password is as it was',wp('eval','echo kunaki_wc_get_password();')==PW,wp('eval','echo kunaki_wc_get_password();'))
+    c,body=put('/wc/v3/settings/kunaki/kunaki_wc_alert_slack_webhook',{'value':'https://hooks.slack.com/services/T1/B1/changedOverRest'}); t('nor is the Slack webhook URL, which is as it was',c==404 and wp('option','get','kunaki_wc_alert_slack_webhook')==HOOK,(c,body[:200]))
+    # WooCommerce's route for reading options by name. Before WooCommerce 11.1.1 it answers an administrator's key with any
+    # option; from then on it refuses one that isn't on its own list. Either way the password must not be in the answer:
+    # a plain read of the option gives the stored, encrypted value.
+    ro=wp('eval','global $wpdb; $ck="ck_".wc_rand_hash(); $cs="cs_".wc_rand_hash(); $wpdb->insert($wpdb->prefix."woocommerce_api_keys",["user_id"=>1,"description"=>"e2e admin read-only","permissions"=>"read","consumer_key"=>wc_api_hash($ck),"consumer_secret"=>$cs,"truncated_key"=>substr($ck,-7)]); echo "$ck:$cs";')
+    c,body=get('/wc-admin/options?options=kunaki_wc_password',k=ro); t('an administrator\'s read-only key is not given the password by /wc-admin/options',c in (200,403) and PW not in body,(c,body[:200]))
+    wp('eval','update_option("kunaki_wc_alert_slack_webhook","");'); t('the Slack webhook URL is blank again after the REST checks',wp('option','get','kunaki_wc_alert_slack_webhook')=='')
 def page(p):
     # A page as the admin that admin() logged in: its status and its HTML. An error page is handed back, not raised.
     try: r=urllib.request.urlopen(B+p,timeout=60); return r.status,r.read().decode()
@@ -241,7 +291,9 @@ for mode in ['disable','enable']:
     want='hpos' if mode=='enable' else 'legacy'; got=wp('eval','echo \\Automattic\\WooCommerce\\Utilities\\OrderUtil::custom_orders_table_usage_is_enabled()?"hpos":"legacy";')
     t(f'order storage switched to {want}',got==want,got)
     wp('option','update','mock_kunaki_mode','ok'); clear()
-    scen('queue'); scen('variation'); scen('sync'); scen('queries')
+    scen('queue'); scen('variation'); scen('sync')
+    print('--- tracking details from Kunaki in the customer email'); scen('tracking_text')
+    scen('queries')
     oid=checkout_flow()
     if oid:
         o=wp('eval',f'$o=wc_get_order({oid}); if("processing"!==$o->get_status()){{$o->set_status("processing");$o->save();}} foreach(as_get_scheduled_actions(["hook"=>"kunaki_wc_submit_order","status"=>"pending","per_page"=>-1],"ids") as $i) ActionScheduler::runner()->process_action($i,"s"); $o=wc_get_order({oid}); echo $o->get_meta("_kunaki_submitted")."|".$o->get_meta("_kunaki_order_id");')
@@ -273,7 +325,7 @@ for mode in ['disable','enable']:
     print('--- an automatic send killed while it waits for Kunaki'); scen('send_killed')
     print('--- a save that fails without throwing'); scen('save_lost')
     update_screen(100 if mode=='disable' else 200)
-admin(); stampede()
+admin(); rest_api(); stampede()
 print('--- update notices from GitHub releases'); scen('updates'); updates_admin(); damaged_library()
 print('--- WP-CLI command on real install'); print(wp('kunaki','sync','--dry-run')[:300]); print(wp('kunaki','sync')[:300])
 print('--- plugin compat'); print(wp('eval','echo wp_json_encode(\\Automattic\\WooCommerce\\Utilities\\FeaturesUtil::get_compatible_plugins_for_feature("cart_checkout_blocks"));'))

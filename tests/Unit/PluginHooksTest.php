@@ -93,6 +93,21 @@ class PluginHooksTest extends KunakiTestCase {
 		$this->assertSame( rtrim( \Kunaki_Updater::REPOSITORY, '/' ), $match[1] );
 	}
 
+	// ── The saved password ─────────────────────────────────────────────
+
+	public function test_the_password_is_encrypted_as_it_is_saved_and_not_decrypted_as_it_is_read() {
+		// A filter that decrypts the option as it is read hands the password to
+		// anything that reads options. Before WooCommerce 11.1.1 its
+		// /wc-admin/options route returned it that way to an administrator's
+		// API key, a read-only key included.
+		$source = $this->source();
+
+		// Two arguments: the value stored now tells a value saved back
+		// unchanged from a new password.
+		$this->assertSame( 1, preg_match( "/^add_filter\\( 'pre_update_option_kunaki_wc_password', 'kunaki_wc_encrypt_password', 10, 2 \\);$/m", $source ) );
+		$this->assertStringNotContainsString( "'option_kunaki_wc_password'", $source );
+	}
+
 	private function source() {
 		return (string) file_get_contents( dirname( __DIR__, 2 ) . '/kunaki-woocommerce.php' );
 	}

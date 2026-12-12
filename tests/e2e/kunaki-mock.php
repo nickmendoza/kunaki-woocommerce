@@ -15,14 +15,23 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 		// A dearer option listed first, only when a scenario asks for it: the
 		// checkout checks expect exactly one rate.
 		$dearer = get_option( 'mock_kunaki_two_rates' ) ? '<Option><Description>UPS Ground</Description><DeliveryTime>1-5 business days</DeliveryTime><Price>9.80</Price></Option>' : '';
-		$r = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText>' . $dearer . '<Option><Description>USPS First Class Mail</Description><DeliveryTime>2-5 business days</DeliveryTime><Price>6.29</Price></Option></Response>';
+		// mock_kunaki_rate: array( 'name' => ..., 'time' => ... ) to report another
+		// name and delivery time for the usual option. Escaped for XML, so the
+		// plugin reads them back as given.
+		$rate = get_option( 'mock_kunaki_rate' );
+		$rate = is_array( $rate ) ? $rate : array();
+		$r = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText>' . $dearer . '<Option><Description>' . htmlspecialchars( (string) ( $rate['name'] ?? 'USPS First Class Mail' ), ENT_XML1 ) . '</Description><DeliveryTime>' . htmlspecialchars( (string) ( $rate['time'] ?? '2-5 business days' ), ENT_XML1 ) . '</DeliveryTime><Price>6.29</Price></Option></Response>';
 	} elseif ( 0 === strpos( $body, '<Order>' ) ) {
 		// 'no_id': a success answer that carries no order ID.
 		$r = 'no_id' === get_option( 'mock_kunaki_mode', 'ok' )
 			? '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText></Response>'
 			: '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>KUN' . count( $log ) . '</OrderId></Response>';
 	} else {
-		$r = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderStatus>' . get_option( 'mock_kunaki_status', 'PROCESSING' ) . '</OrderStatus><TrackingType>USPS</TrackingType><TrackingId>9400</TrackingId></Response>';
+		// mock_kunaki_tracking: array( 'type' => ..., 'id' => ... ) to report other
+		// tracking details. Escaped for XML, so the plugin reads them back as given.
+		$tracking = get_option( 'mock_kunaki_tracking' );
+		$tracking = is_array( $tracking ) ? $tracking : array();
+		$r = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderStatus>' . get_option( 'mock_kunaki_status', 'PROCESSING' ) . '</OrderStatus><TrackingType>' . htmlspecialchars( (string) ( $tracking['type'] ?? 'USPS' ), ENT_XML1 ) . '</TrackingType><TrackingId>' . htmlspecialchars( (string) ( $tracking['id'] ?? '9400' ), ENT_XML1 ) . '</TrackingId></Response>';
 	}
 	return array( 'headers' => array(), 'body' => $r, 'response' => array( 'code' => 200, 'message' => 'OK' ), 'cookies' => array(), 'filename' => null );
 }, 10, 3 );

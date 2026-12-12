@@ -218,18 +218,25 @@ class Kunaki_Order_Status_Sync {
 			case 'SHIPPED':
 				$order->update_meta_data( Kunaki_Delivery_Estimator::META_SHIPPED_AT, gmdate( 'c' ) );
 
+				$customer_note = __( 'Kunaki order shipped! (No tracking number available)', 'kunaki-woocommerce' );
+
 				if ( 'NA' !== $tracking_id && ! empty( $tracking_id ) ) {
+					// Kept either way. The order's Kunaki box shows them as text.
 					$order->update_meta_data( '_kunaki_tracking_type', $tracking_type );
 					$order->update_meta_data( '_kunaki_tracking_id', $tracking_id );
 
-					$customer_note = sprintf(
-						/* translators: 1: carrier name, 2: tracking number */
-						__( 'Kunaki order shipped! Carrier: %1$s, Tracking: %2$s', 'kunaki-woocommerce' ),
-						$tracking_type,
-						$tracking_id
-					);
-				} else {
-					$customer_note = __( 'Kunaki order shipped! (No tracking number available)', 'kunaki-woocommerce' );
+					if ( self::tracking_is_plain( $tracking_type, $tracking_id ) ) {
+						$customer_note = sprintf(
+							/* translators: 1: carrier name, 2: tracking number */
+							__( 'Kunaki order shipped! Carrier: %1$s, Tracking: %2$s', 'kunaki-woocommerce' ),
+							$tracking_type,
+							$tracking_id
+						);
+					} else {
+						// Not emailed: see tracking_is_plain(). The admin can pass
+						// them on once they have looked at them.
+						$admin_note = __( "Kunaki's tracking details for this order were not a carrier name and a tracking code, so they were left out of the customer's email. They are shown under Kunaki Fulfillment on this order.", 'kunaki-woocommerce' );
+					}
 				}
 
 				// Transition to completed if all items are Kunaki products.
@@ -300,6 +307,25 @@ class Kunaki_Order_Status_Sync {
 		$this->send_pending_notes( $order, $notes_json );
 
 		return true;
+	}
+
+	/**
+	 * Whether tracking details are a carrier name and a tracking code, and
+	 * nothing else.
+	 *
+	 * They go into a customer note, and WooCommerce prints a customer note into
+	 * its email as it is, making a link of any web or email address in it. So
+	 * only letters, digits, spaces and hyphens pass: enough for what Kunaki
+	 * documents ("UPS", "Fedex", "XIU897Z9876"), and nothing that can be read
+	 * as markup or as an address.
+	 *
+	 * @param string $tracking_type Carrier name. May be empty.
+	 * @param string $tracking_id   Tracking code.
+	 * @return bool
+	 */
+	private static function tracking_is_plain( $tracking_type, $tracking_id ) {
+		return 1 === preg_match( '/\A[A-Za-z0-9][A-Za-z0-9 -]{0,63}\z/', (string) $tracking_id )
+			&& 1 === preg_match( '/\A[A-Za-z0-9 -]{0,64}\z/', (string) $tracking_type );
 	}
 
 	/**
