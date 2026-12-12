@@ -6,6 +6,15 @@ on:
   pull_request:
     branches: [ main ]
 
+# Nothing here writes to the repository, so the token each job is given may
+# only read it.
+permissions:
+  contents: read
+
+# Each action is pinned to a commit, not to a tag: a tag can be moved to other
+# code, and a commit can't. The comment beside it is the release that commit
+# is. release.yml uses the same commits, so the ones a release runs are ones
+# that have already run here.
 jobs:
   test:
     name: PHP ${{ matrix.php }}
@@ -17,10 +26,10 @@ jobs:
         php: [ '7.4', '8.0', '8.1', '8.2', '8.3', '8.4', '8.5' ]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Set up PHP ${{ matrix.php }}
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php }}
           extensions: openssl, simplexml
@@ -37,10 +46,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Set up PHP
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.4'
           extensions: openssl, simplexml
@@ -60,13 +69,13 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # Only for composer install: setup.sh copies the update checker's
       # library from vendor/ into the plugin. The plugin itself runs on the
       # PHP in the WordPress image.
       - name: Set up PHP
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.3'
           coverage: none
@@ -79,7 +88,7 @@ jobs:
 
       - name: Keep the output of a failed run
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: e2e-output
           path: |
