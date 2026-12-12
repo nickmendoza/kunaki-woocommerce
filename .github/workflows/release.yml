@@ -11,11 +11,20 @@ jobs:
   release:
     runs-on: ubuntu-latest
 
+    # Each action is pinned to a commit, not to a tag: a tag can be moved to
+    # other code, and a commit can't. The comment beside it is the release that
+    # commit is. They are the commits ci.yml uses, which run on every pull
+    # request; this workflow only runs at a tag.
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # This job's token may write to the repository. Checkout would leave
+          # it in .git/config, where every later step could read it. Nothing
+          # here needs it there: publishing hands gh the token itself.
+          persist-credentials: false
 
       - name: Set up PHP
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: '8.2'
           coverage: none
@@ -26,6 +35,10 @@ jobs:
       - name: Build release ZIP
         run: |
           RELEASE_DIR=$(mktemp -d)
+          # /specs is plans and throwaway probe scripts. It is not committed
+          # today; this keeps it out of a store's copy if it ever is. The
+          # slash means the folder at the top only, so nothing of that name
+          # is taken out of vendor/.
           rsync -a \
             --exclude='.git' \
             --exclude='.github' \
@@ -37,6 +50,7 @@ jobs:
             --exclude='.phpunit.result.cache' \
             --exclude='.claude' \
             --exclude='tests' \
+            --exclude='/specs' \
             --exclude='phpunit.xml.dist' \
             --exclude='phpstan.neon' \
             --exclude='phpstan-bootstrap.php' \
