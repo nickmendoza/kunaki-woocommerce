@@ -19,6 +19,7 @@ use Kunaki_Updater;
 class ReleaseCheckTest extends KunakiTestCase {
 
 	use BuildsPluginFolders;
+	use ReadsWorkflows;
 
 	const SCRIPT = '.github/scripts/check-release-zip.php';
 
@@ -367,9 +368,7 @@ class ReleaseCheckTest extends KunakiTestCase {
 	 * @return string The arguments gh was called with.
 	 */
 	private function publish( $tag ) {
-		$workflow = (string) file_get_contents( $this->root() . '/.github/workflows/release.yml' );
-		$this->assertSame( 1, preg_match( '/- name: Create GitHub release\n {8}run: \|\n((?: {10}.*\n)+)/', $workflow, $match ), 'The publish step is no longer a "run: |" block.' );
-		$script = (string) preg_replace( '/^ {10}/m', '', $match[1] );
+		$script = $this->step_script( $this->workflow( 'release.yml' ), 'Create GitHub release' );
 
 		$bin = sys_get_temp_dir() . '/kunaki-gh-' . uniqid();
 		mkdir( $bin );
