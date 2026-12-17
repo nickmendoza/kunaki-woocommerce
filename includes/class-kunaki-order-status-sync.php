@@ -225,13 +225,16 @@ class Kunaki_Order_Status_Sync {
 					$order->update_meta_data( '_kunaki_tracking_type', $tracking_type );
 					$order->update_meta_data( '_kunaki_tracking_id', $tracking_id );
 
+					// 'NA' is what Kunaki documents for no trackable carrier.
+					$has_carrier = '' !== $tracking_type && 'NA' !== $tracking_type;
+
 					if ( ! self::tracking_code_is_plain( $tracking_id ) ) {
 						// Not emailed. The admin can pass them on once they have
 						// looked at them.
 						$admin_note = __( "Kunaki's tracking details for this order were not a carrier name and a tracking code, so they were left out of the customer's email. They are shown under Kunaki Fulfillment on this order.", 'kunaki-woocommerce' );
-					} elseif ( ! self::carrier_is_plain( $tracking_type ) ) {
+					} elseif ( ! $has_carrier || ! self::carrier_is_plain( $tracking_type ) ) {
 						// The code is what the customer needs, so it is emailed
-						// without the carrier. Kunaki may also have named none.
+						// without the carrier.
 						$customer_note = sprintf(
 							/* translators: %s: tracking number */
 							__( 'Kunaki order shipped! Tracking: %s', 'kunaki-woocommerce' ),
@@ -239,7 +242,7 @@ class Kunaki_Order_Status_Sync {
 						);
 						// Says what is in the note, not that it was emailed: the
 						// store may have that email turned off.
-						if ( '' !== $tracking_type ) {
+						if ( $has_carrier ) {
 							$admin_note = __( "Kunaki's name for this order's carrier can't be emailed as it is, so it was left out of the note to the customer. The tracking code is in that note. The name and the code are both shown under Kunaki Fulfillment on this order.", 'kunaki-woocommerce' );
 						}
 					} else {
