@@ -82,7 +82,8 @@ case 'tracking_text':
   return [$id,$note,$all]; };
  $shown=function($body){ $at=strpos($body,'Kunaki order shipped'); return false===$at?'(no shipping note in any email)':trim(preg_replace('/\s+/',' ',substr($body,$at,260))); };
  $admin_notes=function($id){ return implode("\n",array_map(fn($n)=>$n->content,wc_get_order_notes(['order_id'=>$id,'type'=>'internal']))); };
- $held='left out of the customer';
+ // What the admin is told: the tracking code was held back, or only the carrier's name was.
+ $held='were not a carrier name and a tracking code'; $sent='The tracking code is in that note';
  // 1. Markup and a web address.
  [$id,$note,$all]=$ship('USPS<img src=x onerror=alert(1)>','9400<script>alert(2)</script> https://evil.example/track'); $o=wc_get_order($id);
  echo "EMAIL [markup] ".$shown($note)."\n";
@@ -91,25 +92,30 @@ case 'tracking_text':
  t('markup: the email says no tracking number is available',false!==strpos($note,'No tracking number available'),$shown($note));
  t('markup: the order is completed','completed'===$o->get_status(),$o->get_status());
  t('markup: the tracking details are kept on the order as plain text',false!==strpos((string)$o->get_meta('_kunaki_tracking_id'),'9400')&&false===strpos($o->get_meta('_kunaki_tracking_type').$o->get_meta('_kunaki_tracking_id'),'<'),[$o->get_meta('_kunaki_tracking_type'),$o->get_meta('_kunaki_tracking_id')]);
- t('markup: an order note tells the admin they were left out',false!==strpos($admin_notes($id),$held),$admin_notes($id));
+ t('markup: an order note tells the admin they were left out, the code too',false!==strpos($admin_notes($id),$held)&&false===strpos($admin_notes($id),$sent),$admin_notes($id));
  // 2. A web address alone. WooCommerce makes a link of one in the email.
  [$id,$note,$all]=$ship('UPS','https://evil.example/track'); $o=wc_get_order($id);
  echo "EMAIL [address] ".$shown($note)."\n";
  t('address: no link to it in any email',false!==strpos($note,'Kunaki order shipped')&&false===strpos($all,'evil.example'),$shown($note));
- t('address: an order note tells the admin it was left out',false!==strpos($admin_notes($id),$held),$admin_notes($id));
+ t('address: an order note tells the admin it was left out',false!==strpos($admin_notes($id),$held)&&false===strpos($admin_notes($id),$sent),$admin_notes($id));
  t('address: it is kept on the order','https://evil.example/track'===(string)$o->get_meta('_kunaki_tracking_id'),$o->get_meta('_kunaki_tracking_id'));
  // 3. A carrier and a tracking code, as Kunaki documents them: emailed as before.
  [$id,$note,$all]=$ship('UPS','1Z999AA10123456784'); $o=wc_get_order($id);
  echo "EMAIL [code] ".$shown($note)."\n";
  t('code: the carrier and tracking code are in the email',false!==strpos($note,'Carrier: UPS, Tracking: 1Z999AA10123456784'),$shown($note));
- t('code: no note about leaving anything out',false===strpos($admin_notes($id),$held),$admin_notes($id));
+ t('code: no note about leaving anything out',false===strpos($admin_notes($id),'left out of'),$admin_notes($id));
  // 4. A carrier's name with dots in it, and a tracking code: the code is emailed without the name.
  [$id,$note,$all]=$ship('U.S. Postal Service','9400111899223100001234'); $o=wc_get_order($id);
  echo "EMAIL [carrier] ".$shown($note)."\n";
  t('carrier: the tracking code is in the email',false!==strpos($note,'Kunaki order shipped! Tracking: 9400111899223100001234'),$shown($note));
  t('carrier: its name is in no email',false!==strpos($note,'Kunaki order shipped')&&false===strpos($all,'U.S. Postal'),$shown($note));
- t('carrier: an order note tells the admin the name was left out and the code emailed',false!==strpos($admin_notes($id),$held)&&false!==strpos($admin_notes($id),'The tracking code was emailed'),$admin_notes($id));
+ t('carrier: an order note tells the admin the name was left out and the code was not',false!==strpos($admin_notes($id),$sent)&&false===strpos($admin_notes($id),$held),$admin_notes($id));
  t('carrier: the name is kept on the order','U.S. Postal Service'===(string)$o->get_meta('_kunaki_tracking_type'),$o->get_meta('_kunaki_tracking_type'));
+ // 5. A tracking code and no carrier: the code is emailed on its own, and nothing was left out.
+ [$id,$note,$all]=$ship('','9400111899223100001234');
+ echo "EMAIL [no carrier] ".$shown($note)."\n";
+ t('no carrier: the tracking code is in the email on its own',false!==strpos($note,'Kunaki order shipped! Tracking: 9400111899223100001234'),$shown($note));
+ t('no carrier: no note about leaving anything out',false===strpos($admin_notes($id),'left out of'),$admin_notes($id));
  delete_option('mock_kunaki_tracking'); update_option('mock_kunaki_status','PROCESSING');
  break;
 case 'queries':

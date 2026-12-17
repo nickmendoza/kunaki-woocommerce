@@ -231,13 +231,17 @@ class Kunaki_Order_Status_Sync {
 						$admin_note = __( "Kunaki's tracking details for this order were not a carrier name and a tracking code, so they were left out of the customer's email. They are shown under Kunaki Fulfillment on this order.", 'kunaki-woocommerce' );
 					} elseif ( ! self::carrier_is_plain( $tracking_type ) ) {
 						// The code is what the customer needs, so it is emailed
-						// without the carrier.
+						// without the carrier. Kunaki may also have named none.
 						$customer_note = sprintf(
 							/* translators: %s: tracking number */
 							__( 'Kunaki order shipped! Tracking: %s', 'kunaki-woocommerce' ),
 							$tracking_id
 						);
-						$admin_note = __( "Kunaki's name for this order's carrier can't be emailed as it is, so it was left out of the customer's email. The tracking code was emailed. Both are shown under Kunaki Fulfillment on this order.", 'kunaki-woocommerce' );
+						// Says what is in the note, not that it was emailed: the
+						// store may have that email turned off.
+						if ( '' !== $tracking_type ) {
+							$admin_note = __( "Kunaki's name for this order's carrier can't be emailed as it is, so it was left out of the note to the customer. The tracking code is in that note. The name and the code are both shown under Kunaki Fulfillment on this order.", 'kunaki-woocommerce' );
+						}
 					} else {
 						$customer_note = sprintf(
 							/* translators: 1: carrier name, 2: tracking number */
@@ -341,11 +345,11 @@ class Kunaki_Order_Status_Sync {
 	 * A real name can fail this ("U.S. Postal Service"): a dot is also what
 	 * makes a web address. The code is then emailed without it.
 	 *
-	 * @param string $tracking_type Carrier name. May be empty.
+	 * @param string $tracking_type Carrier name. An empty one is not a name.
 	 * @return bool
 	 */
 	private static function carrier_is_plain( $tracking_type ) {
-		return 1 === preg_match( '/\A[A-Za-z0-9 -]{0,64}\z/', (string) $tracking_type );
+		return 1 === preg_match( '/\A[A-Za-z0-9 -]{1,64}\z/', (string) $tracking_type );
 	}
 
 	/**

@@ -114,9 +114,29 @@ class OrderStatusSyncTest extends KunakiTestCase {
 			"Kunaki's documented one" => array( 'Fedex', 'XIU897Z9876' ),
 			'spaces in the code'      => array( 'USPS', '9400 1118 9922 3100 0012 34' ),
 			'hyphens'                 => array( 'USPS First-Class Mail', 'AB-123-456' ),
-			'no carrier named'        => array( '', '9400111899223100001234' ),
 			'longest code allowed'    => array( 'UPS', str_repeat( '9', 64 ) ),
+			'longest carrier allowed' => array( str_repeat( 'U', 64 ), '1Z999AA10123456784' ),
 		);
+	}
+
+	public function test_shipped_with_no_carrier_named_emails_the_code_alone() {
+		$id    = '9400111899223100001234';
+		$order = $this->create_order_mock( 'KUN123', 'PROCESSING' );
+
+		$this->mock_api_status( 'KUN123', 'SHIPPED', '', $id );
+		$this->mock_wc_get_orders( array( $order ) );
+
+		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_tracking_id', $id )->once();
+		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_all_items' )->andReturn( 'yes' );
+		$order->shouldReceive( 'set_status' )->with( 'completed', Mockery::type( 'string' ) )->once();
+		$order->shouldReceive( 'save' )->once();
+		// The one note: nothing was left out, so the admin is told nothing.
+		$order->shouldReceive( 'add_order_note' )->with( "Kunaki order shipped! Tracking: {$id}", true )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_sync_note_pending' )->once();
+		$order->shouldReceive( 'save_meta_data' )->once();
+
+		$this->sync->sync_all_pending_orders();
 	}
 
 	/**
@@ -140,7 +160,7 @@ class OrderStatusSyncTest extends KunakiTestCase {
 		$order->shouldReceive( 'save' )->once();
 		// Only these two notes. Any other, such as one carrying the tracking, fails the test.
 		$order->shouldReceive( 'add_order_note' )->with( 'Kunaki order shipped! (No tracking number available)', true )->once();
-		$order->shouldReceive( 'add_order_note' )->with( Mockery::pattern( '/left out of the customer\'s email.*shown under Kunaki Fulfillment/' ), false )->once();
+		$order->shouldReceive( 'add_order_note' )->with( Mockery::pattern( '/were not a carrier name and a tracking code.*left out of the customer\'s email.*shown under Kunaki Fulfillment/' ), false )->once();
 		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_sync_note_pending' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 
@@ -181,7 +201,7 @@ class OrderStatusSyncTest extends KunakiTestCase {
 		$order->shouldReceive( 'save' )->once();
 		// Only these two notes. Any other, such as one carrying the carrier, fails the test.
 		$order->shouldReceive( 'add_order_note' )->with( "Kunaki order shipped! Tracking: {$id}", true )->once();
-		$order->shouldReceive( 'add_order_note' )->with( Mockery::pattern( '/carrier.*left out of the customer\'s email.*tracking code was emailed.*shown under Kunaki Fulfillment/' ), false )->once();
+		$order->shouldReceive( 'add_order_note' )->with( Mockery::pattern( '/carrier.*left out of the note to the customer.*tracking code is in that note.*shown under Kunaki Fulfillment/' ), false )->once();
 		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_sync_note_pending' )->once();
 		$order->shouldReceive( 'save_meta_data' )->once();
 
