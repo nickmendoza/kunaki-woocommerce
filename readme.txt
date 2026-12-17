@@ -3,7 +3,7 @@ Contributors: mobilecodemedia
 Tags: kunaki, woocommerce, fulfillment, cd, shipping
 Requires at least: 5.8
 Tested up to: 7.1
-Stable tag: 1.5.2
+Stable tag: 1.6.0
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -116,6 +116,20 @@ Yes. The plugin works with WooCommerce High-Performance Order Storage (custom or
 
 == Changelog ==
 
+= 1.6.0 =
+* Security: The saved Kunaki password could be read through WooCommerce's REST API by anyone who can manage WooCommerce, and with any API key of theirs, a read-only key included. It can't be read there any more, and it is now only decrypted where the plugin itself uses it. If someone who shouldn't have the password may have had such a key, change the password at Kunaki and save the new one in the settings.
+* Security: The Slack webhook URL is no longer listed in WooCommerce's REST API either. Before WooCommerce 11.1.1, an administrator's API key can still read it another way, so keep WooCommerce up to date.
+* Security: A tracking code and carrier name from Kunaki are only emailed to the customer when they are plain text (letters, digits, spaces and hyphens). If only the carrier's name isn't, the code is emailed without it. Whatever is left out is kept on the order, with a note telling you.
+* Security: Kunaki's name for a shipping option is shown as plain text in the order note a Retry writes.
+* Change: An automatic send that is interrupted while it waits for Kunaki (a process the host stopped, a fatal error, a server restart) is no longer sent again by itself, because Kunaki may already have the order and would make and bill it twice. The order is held on the Kunaki Failures page with a message saying what to check and, if alerts are on, a "Check Kunaki for order" alert.
+* Change: An order that Kunaki says it accepted, but gives no order ID for, is held in the same way instead of being retried.
+* Fix: A new order whose first send was interrupted was left with no record, so it wasn't listed and nobody was told. It is now listed and held.
+* Fix: A new order Kunaki turned away could be left unlisted and never sent when the database lost the record of the failure.
+* Fix: An order Kunaki accepted could be sent again after a status change, as a second billed order, when the database lost the record that it was sent.
+* Fix: Saving WordPress's all-options screen no longer replaces the Kunaki password with its own encrypted form.
+* Dev: `get_option( 'kunaki_wc_password' )` and `wp option get kunaki_wc_password` now return the encrypted value. Code that read the password that way has to call `kunaki_wc_get_password()`.
+* Dev: The `kunaki_wc_order_needs_attention` action has a new reason, `interrupted_send`: it isn't known whether Kunaki has the order.
+
 = 1.5.2 =
 * Fix: An order could be sent to Kunaki twice, as two billed orders, when someone clicked Retry on it while the automatic retry was working through its list.
 * Fix: The automatic retry could mark an order as needing you just after a Retry had sent it.
@@ -185,6 +199,9 @@ Yes. The plugin works with WooCommerce High-Performance Order Storage (custom or
 * Fix: Reset retry budget when admin manually retries an exhausted order.
 
 == Upgrade Notice ==
+
+= 1.6.0 =
+Security update: the saved Kunaki password could be read through WooCommerce's REST API, even with a read-only API key. Also stops an order being sent to Kunaki twice when an automatic send is interrupted.
 
 = 1.5.2 =
 Fixes an order being sent to Kunaki twice when Retry was clicked during an automatic retry, and keeps the order of an interrupted Retry on the Kunaki Failures page.
