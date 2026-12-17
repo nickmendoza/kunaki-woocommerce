@@ -296,7 +296,7 @@ The password is encrypted by a `pre_update_option` filter whenever the option is
 
 What Kunaki's API returns is not trusted to be plain text. Error messages, order IDs, statuses and tracking details have any markup removed as they are read, before they are stored or shown.
 
-A tracking code and its carrier go into the customer's shipping email only when they are made of letters, digits, spaces and hyphens, up to 64 characters each. WooCommerce prints a customer note into its email as it is, and makes a link of any web or email address in it. If only the carrier's name doesn't fit that (`U.S. Postal Service` has dots), or Kunaki names no carrier, the code is emailed on its own. If the code doesn't, neither is emailed, and the customer is still told the order shipped. Either way both are kept on the order and shown as text in its Kunaki Fulfillment box, and an order note tells you if anything was left out.
+A tracking code and its carrier go into the customer's shipping email only when they are made of letters, digits, spaces and hyphens, up to 64 characters each. WooCommerce prints a customer note into its email as it is, and makes a link of any web or email address in it. If only the carrier's name doesn't fit that (`U.S. Postal Service` has dots), or Kunaki names no carrier (it sends nothing, or `NA`), the code is emailed on its own. If the code doesn't, neither is emailed, and the customer is still told the order shipped. Either way what Kunaki sent is kept on the order, the code and any carrier are shown as text in its Kunaki Fulfillment box, and an order note tells you if anything was left out.
 
 A shipping option's name and delivery time are kept exactly as Kunaki sent them, because the name is sent back with the order and has to match. WooCommerce removes markup from both where it shows them, and the plugin escapes both in its own order note, the one that names the option a Retry chose.
 
@@ -306,7 +306,7 @@ The test suite runs entirely outside WordPress. No WordPress installation, no da
 
 This isolation strategy means tests execute in seconds, run in CI without infrastructure, and validate plugin logic without conflating it with WordPress behavior.
 
-848 unit tests cover:
+852 unit tests cover:
 
 | Area | What's Validated |
 |------|-----------------|

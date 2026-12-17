@@ -2790,6 +2790,32 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->assertStringNotContainsString( 'Retry', $html );
 	}
 
+	/**
+	 * @dataProvider tracking_lines
+	 */
+	public function test_display_order_info_names_the_carrier_only_when_there_is_one( $type, $line ) {
+		$order = Mockery::mock( 'WC_Order' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_order_id' )->andReturn( 'KUN555' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( 'yes' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_order_status' )->andReturn( 'SHIPPED' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_tracking_id' )->andReturn( '9400111' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_tracking_type' )->andReturn( $type );
+
+		ob_start();
+		$this->fulfillment->display_kunaki_order_info( $order );
+		$html = ob_get_clean();
+
+		$this->assertStringContainsString( "<p><strong>Tracking:</strong> {$line}</p>", $html );
+	}
+
+	public static function tracking_lines() {
+		return array(
+			'a carrier'              => array( 'USPS', 'USPS &ndash; 9400111' ),
+			'nothing sent'           => array( '', '9400111' ),
+			"Kunaki's word for none" => array( 'NA', '9400111' ),
+		);
+	}
+
 	public function test_display_order_info_shows_failed_with_retry_button() {
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );

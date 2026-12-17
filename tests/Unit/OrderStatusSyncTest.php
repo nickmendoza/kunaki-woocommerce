@@ -119,13 +119,17 @@ class OrderStatusSyncTest extends KunakiTestCase {
 		);
 	}
 
-	public function test_shipped_with_no_carrier_named_emails_the_code_alone() {
+	/**
+	 * @dataProvider no_carrier_named
+	 */
+	public function test_shipped_with_no_carrier_named_emails_the_code_alone( $type ) {
 		$id    = '9400111899223100001234';
 		$order = $this->create_order_mock( 'KUN123', 'PROCESSING' );
 
-		$this->mock_api_status( 'KUN123', 'SHIPPED', '', $id );
+		$this->mock_api_status( 'KUN123', 'SHIPPED', $type, $id );
 		$this->mock_wc_get_orders( array( $order ) );
 
+		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_tracking_type', $type )->once();
 		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_tracking_id', $id )->once();
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_all_items' )->andReturn( 'yes' );
@@ -137,6 +141,13 @@ class OrderStatusSyncTest extends KunakiTestCase {
 		$order->shouldReceive( 'save_meta_data' )->once();
 
 		$this->sync->sync_all_pending_orders();
+	}
+
+	public static function no_carrier_named() {
+		return array(
+			'nothing sent'           => array( '' ),
+			"Kunaki's word for none" => array( 'NA' ),
+		);
 	}
 
 	/**

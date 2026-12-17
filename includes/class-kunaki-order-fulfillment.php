@@ -1687,7 +1687,11 @@ class Kunaki_Order_Fulfillment {
 			$tracking_type = $order->get_meta( '_kunaki_tracking_type' );
 			if ( ! empty( $tracking_id ) && 'NA' !== $tracking_id ) {
 				echo '<p><strong>' . esc_html__( 'Tracking:', 'kunaki-woocommerce' ) . '</strong> ';
-				echo esc_html( $tracking_type ) . ' &ndash; ' . esc_html( $tracking_id );
+				// Kunaki may name no carrier, or say 'NA' for none.
+				if ( '' !== $tracking_type && 'NA' !== $tracking_type ) {
+					echo esc_html( $tracking_type ) . ' &ndash; ';
+				}
+				echo esc_html( $tracking_id );
 				echo '</p>';
 			}
 
