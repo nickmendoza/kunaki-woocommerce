@@ -152,13 +152,52 @@ class OrderStatusSyncTest extends KunakiTestCase {
 			'a web address'            => array( 'UPS', 'https://evil.example/track' ),
 			'a www address'            => array( 'UPS', 'www.evil.example' ),
 			'an email address'         => array( 'UPS', 'track@evil.example' ),
-			'an address in the carrier' => array( 'see evil.example', '1Z999AA10123456784' ),
-			'a dot in the carrier'     => array( 'U.P.S', '1Z999AA10123456784' ),
+			'an address in both'       => array( 'see evil.example', 'https://evil.example/track' ),
 			'one character too long'   => array( 'UPS', str_repeat( '9', 65 ) ),
-			'a carrier too long'       => array( str_repeat( 'U', 65 ), '1Z999AA10123456784' ),
 			'a line break in the code' => array( 'UPS', "1Z999\n1Z888" ),
 			// What is left of markup once the API client has made it plain text.
 			'markup around an address' => array( 'UPS', '9400&lt;b&gt;&lt;/b&gt; https://evil.example/track', '9400 https://evil.example/track' ),
+		);
+	}
+
+	/**
+	 * A carrier's name can hold punctuation and still be a carrier's name. The
+	 * customer needs the code more than the name, so the name alone is left out.
+	 *
+	 * @dataProvider carriers_that_are_not_emailed
+	 */
+	public function test_shipped_with_an_unexpected_carrier_still_emails_the_code( $type, $stored_type = null ) {
+		$id    = '1Z999AA10123456784';
+		$order = $this->create_order_mock( 'KUN123', 'PROCESSING' );
+
+		$this->mock_api_status( 'KUN123', 'SHIPPED', $type, $id );
+		$this->mock_wc_get_orders( array( $order ) );
+
+		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_tracking_type', null === $stored_type ? $type : $stored_type )->once();
+		$order->shouldReceive( 'update_meta_data' )->with( '_kunaki_tracking_id', $id )->once();
+		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_all_items' )->andReturn( 'yes' );
+		$order->shouldReceive( 'set_status' )->with( 'completed', Mockery::type( 'string' ) )->once();
+		$order->shouldReceive( 'save' )->once();
+		// Only these two notes. Any other, such as one carrying the carrier, fails the test.
+		$order->shouldReceive( 'add_order_note' )->with( "Kunaki order shipped! Tracking: {$id}", true )->once();
+		$order->shouldReceive( 'add_order_note' )->with( Mockery::pattern( '/carrier.*left out of the customer\'s email.*tracking code was emailed.*shown under Kunaki Fulfillment/' ), false )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_sync_note_pending' )->once();
+		$order->shouldReceive( 'save_meta_data' )->once();
+
+		$this->sync->sync_all_pending_orders();
+	}
+
+	public static function carriers_that_are_not_emailed() {
+		return array(
+			'dots'                     => array( 'U.S. Postal Service' ),
+			'brackets'                 => array( 'FedEx (SmartPost)' ),
+			'a web address'            => array( 'see evil.example' ),
+			'an email address'         => array( 'track@evil.example' ),
+			'an @ and no dot'          => array( 'UPS@Home' ),
+			'one character too long'   => array( str_repeat( 'U', 65 ) ),
+			// What is left of markup once the API client has made it plain text.
+			'markup around an address' => array( 'USPS&lt;b&gt;&lt;/b&gt; https://evil.example/track', 'USPS https://evil.example/track' ),
 		);
 	}
 

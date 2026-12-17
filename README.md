@@ -296,7 +296,7 @@ The password is encrypted by a `pre_update_option` filter whenever the option is
 
 What Kunaki's API returns is not trusted to be plain text. Error messages, order IDs, statuses and tracking details have any markup removed as they are read, before they are stored or shown.
 
-Tracking details go into the customer's shipping email only when they are a carrier name and a tracking code: letters, digits, spaces and hyphens, up to 64 characters each. WooCommerce prints a customer note into its email as it is, and makes a link of any web or email address in it. Anything else is left out of the email. The customer is still told the order shipped, the details are kept on the order and shown as text in its Kunaki Fulfillment box, and an order note tells you they were left out.
+A tracking code and its carrier go into the customer's shipping email only when they are made of letters, digits, spaces and hyphens, up to 64 characters each. WooCommerce prints a customer note into its email as it is, and makes a link of any web or email address in it. If only the carrier's name doesn't fit that (`U.S. Postal Service` has dots), the code is emailed without the name. If the code doesn't, neither is emailed, and the customer is still told the order shipped. Either way both are kept on the order and shown as text in its Kunaki Fulfillment box, and an order note tells you what was left out.
 
 A shipping option's name and delivery time are kept exactly as Kunaki sent them, because the name is sent back with the order and has to match. WooCommerce removes markup from both where it shows them, and the plugin escapes both in its own order note, the one that names the option a Retry chose.
 
@@ -306,13 +306,13 @@ The test suite runs entirely outside WordPress. No WordPress installation, no da
 
 This isolation strategy means tests execute in seconds, run in CI without infrastructure, and validate plugin logic without conflating it with WordPress behavior.
 
-842 unit tests cover:
+847 unit tests cover:
 
 | Area | What's Validated |
 |------|-----------------|
 | API Client | XML request construction, response parsing, HTTP error handling, HTML-wrapped response extraction, credential injection, the supported-country list and its filter, markup removed from the text Kunaki returns while a shipping option's name is kept as sent, the saved password decrypted for the request |
 | Order Fulfillment | Duplicate submission prevention across all four layers, atomic lock acquisition and release, a re-check after the lock that reads the order and its durable marker past WooCommerce's cache, a retry cron that decides on each order as it is now rather than as its batch loaded it (still processing, and not being sent by another process at that moment), meta storage, mixed cart detection, fallback marker recovery, reading the order back after each save that must not be lost (a write the database lost without an error is handled like one that threw), failure meta recording and cleanup, auto-retry with backoff, exhaustion handling, orphaned failure recovery (a permanent failure stays permanent), the record of each automatic send (written just before the request, deleted only once its result is saved) and holding an order whose send died, whoever meets the record first (marking it sent instead when its durable submitted marker is there, and never undoing the hold from a queued submission that threw), retry logic, the three outcomes for an order paid while the plugin was inactive, holding an order that was already waiting when the plugin went inactive for a day or more, leaving refunded discs out of what is sent, and taking an order with nothing left to send off the failure lists |
-| Order Status Sync | SHIPPED/DECLINED/PENDING transitions, tracking info extraction, tracking details that aren't a carrier and a code kept out of the customer's email, auto-completion logic for pure-Kunaki vs. mixed orders, save-before-notify ordering |
+| Order Status Sync | SHIPPED/DECLINED/PENDING transitions, tracking info extraction, a tracking code that isn't one kept out of the customer's email, a code emailed without its carrier when only the carrier's name can't be, auto-completion logic for pure-Kunaki vs. mixed orders, save-before-notify ordering |
 | Shipping Method | Rate calculation, Kunaki product filtering, transient cache hit/miss, state/province handling for US/CA vs. international, country name resolution |
 | Product Meta | 10-character alphanumeric validation, capability checks, admin column rendering, safe handling of absent POST fields |
 | Logger | Debug gating based on settings, log level routing, structured JSON context, invalid UTF-8 fallback |

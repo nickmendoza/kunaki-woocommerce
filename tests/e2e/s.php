@@ -68,8 +68,8 @@ case 'sync':
  $sh=0; foreach(get_option('mock_kunaki_log',[]) as $b) if(strpos($b,'K'.$ship)!==false) $sh++; t('no API call for the shipped order',0===$sh);
  break;
 case 'tracking_text':
- // What the customer is emailed when Kunaki reports a shipped order. Tracking details that are not a carrier
- // and a tracking code stay out of the email, and the admin is told where to find them.
+ // What the customer is emailed when Kunaki reports a shipped order. A tracking code that isn't one stays out of
+ // the email, with its carrier. A carrier that isn't plain stays out on its own. The admin is told where to find them.
  foreach(wc_get_orders(['status'=>'processing','limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
  delete_option('kunaki_wc_circuit_breaker'); update_option('mock_kunaki_mode','ok'); update_option('mock_kunaki_status','SHIPPED');
  $GLOBALS['mails']=[]; add_filter('pre_wp_mail',function($r,$a){ $GLOBALS['mails'][]=$a; return true; },10,2);
@@ -103,6 +103,13 @@ case 'tracking_text':
  echo "EMAIL [code] ".$shown($note)."\n";
  t('code: the carrier and tracking code are in the email',false!==strpos($note,'Carrier: UPS, Tracking: 1Z999AA10123456784'),$shown($note));
  t('code: no note about leaving anything out',false===strpos($admin_notes($id),$held),$admin_notes($id));
+ // 4. A carrier's name with dots in it, and a tracking code: the code is emailed without the name.
+ [$id,$note,$all]=$ship('U.S. Postal Service','9400111899223100001234'); $o=wc_get_order($id);
+ echo "EMAIL [carrier] ".$shown($note)."\n";
+ t('carrier: the tracking code is in the email',false!==strpos($note,'Kunaki order shipped! Tracking: 9400111899223100001234'),$shown($note));
+ t('carrier: its name is in no email',false!==strpos($note,'Kunaki order shipped')&&false===strpos($all,'U.S. Postal'),$shown($note));
+ t('carrier: an order note tells the admin the name was left out and the code emailed',false!==strpos($admin_notes($id),$held)&&false!==strpos($admin_notes($id),'The tracking code was emailed'),$admin_notes($id));
+ t('carrier: the name is kept on the order','U.S. Postal Service'===(string)$o->get_meta('_kunaki_tracking_type'),$o->get_meta('_kunaki_tracking_type'));
  delete_option('mock_kunaki_tracking'); update_option('mock_kunaki_status','PROCESSING');
  break;
 case 'queries':

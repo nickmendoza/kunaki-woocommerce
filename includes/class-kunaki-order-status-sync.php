@@ -225,17 +225,26 @@ class Kunaki_Order_Status_Sync {
 					$order->update_meta_data( '_kunaki_tracking_type', $tracking_type );
 					$order->update_meta_data( '_kunaki_tracking_id', $tracking_id );
 
-					if ( self::tracking_is_plain( $tracking_type, $tracking_id ) ) {
+					if ( ! self::tracking_code_is_plain( $tracking_id ) ) {
+						// Not emailed. The admin can pass them on once they have
+						// looked at them.
+						$admin_note = __( "Kunaki's tracking details for this order were not a carrier name and a tracking code, so they were left out of the customer's email. They are shown under Kunaki Fulfillment on this order.", 'kunaki-woocommerce' );
+					} elseif ( ! self::carrier_is_plain( $tracking_type ) ) {
+						// The code is what the customer needs, so it is emailed
+						// without the carrier.
+						$customer_note = sprintf(
+							/* translators: %s: tracking number */
+							__( 'Kunaki order shipped! Tracking: %s', 'kunaki-woocommerce' ),
+							$tracking_id
+						);
+						$admin_note = __( "Kunaki's name for this order's carrier can't be emailed as it is, so it was left out of the customer's email. The tracking code was emailed. Both are shown under Kunaki Fulfillment on this order.", 'kunaki-woocommerce' );
+					} else {
 						$customer_note = sprintf(
 							/* translators: 1: carrier name, 2: tracking number */
 							__( 'Kunaki order shipped! Carrier: %1$s, Tracking: %2$s', 'kunaki-woocommerce' ),
 							$tracking_type,
 							$tracking_id
 						);
-					} else {
-						// Not emailed: see tracking_is_plain(). The admin can pass
-						// them on once they have looked at them.
-						$admin_note = __( "Kunaki's tracking details for this order were not a carrier name and a tracking code, so they were left out of the customer's email. They are shown under Kunaki Fulfillment on this order.", 'kunaki-woocommerce' );
 					}
 				}
 
@@ -310,22 +319,33 @@ class Kunaki_Order_Status_Sync {
 	}
 
 	/**
-	 * Whether tracking details are a carrier name and a tracking code, and
-	 * nothing else.
+	 * Whether Kunaki's tracking ID is a tracking code and nothing else.
 	 *
-	 * They go into a customer note, and WooCommerce prints a customer note into
+	 * It goes into a customer note, and WooCommerce prints a customer note into
 	 * its email as it is, making a link of any web or email address in it. So
 	 * only letters, digits, spaces and hyphens pass: enough for what Kunaki
-	 * documents ("UPS", "Fedex", "XIU897Z9876"), and nothing that can be read
-	 * as markup or as an address.
+	 * documents ("XIU897Z9876"), and nothing that can be read as markup or as
+	 * an address.
 	 *
-	 * @param string $tracking_type Carrier name. May be empty.
-	 * @param string $tracking_id   Tracking code.
+	 * @param string $tracking_id Tracking code.
 	 * @return bool
 	 */
-	private static function tracking_is_plain( $tracking_type, $tracking_id ) {
-		return 1 === preg_match( '/\A[A-Za-z0-9][A-Za-z0-9 -]{0,63}\z/', (string) $tracking_id )
-			&& 1 === preg_match( '/\A[A-Za-z0-9 -]{0,64}\z/', (string) $tracking_type );
+	private static function tracking_code_is_plain( $tracking_id ) {
+		return 1 === preg_match( '/\A[A-Za-z0-9][A-Za-z0-9 -]{0,63}\z/', (string) $tracking_id );
+	}
+
+	/**
+	 * Whether Kunaki's tracking type can go into the customer's email as a
+	 * carrier name. The same characters as a tracking code, for the same reason.
+	 *
+	 * A real name can fail this ("U.S. Postal Service"): a dot is also what
+	 * makes a web address. The code is then emailed without it.
+	 *
+	 * @param string $tracking_type Carrier name. May be empty.
+	 * @return bool
+	 */
+	private static function carrier_is_plain( $tracking_type ) {
+		return 1 === preg_match( '/\A[A-Za-z0-9 -]{0,64}\z/', (string) $tracking_type );
 	}
 
 	/**
