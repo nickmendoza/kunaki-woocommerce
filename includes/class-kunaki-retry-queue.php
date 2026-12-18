@@ -181,21 +181,35 @@ class Kunaki_Retry_Queue {
 			? wp_unslash( $_POST['kunaki_order_id'] )
 			: '';
 
-		$fulfillment = new Kunaki_Order_Fulfillment();
-		$result      = $fulfillment->record_kunaki_order_id( $order_id, $kunaki_order_id );
+		$fulfillment   = new Kunaki_Order_Fulfillment();
+		$kunaki_status = '';
+		$result        = $fulfillment->record_kunaki_order_id( $order_id, $kunaki_order_id, $kunaki_status );
 
 		if ( is_wp_error( $result ) ) {
 			wp_send_json_error( array( 'message' => $result->get_error_message() ) );
 		}
+
+		// The ID as it was recorded, and what Kunaki says of it. Kunaki's answer
+		// doesn't say whose order it is, so a status the admin doesn't expect of
+		// this order is the one sign of a wrong ID. There is no status when the
+		// ID was in the order's durable marker already: Kunaki isn't asked again.
+		$recorded = '' !== $kunaki_status
+			? sprintf(
+				/* translators: 1: Kunaki order ID, 2: Kunaki's status for that order, such as PROCESSING or SHIPPED */
+				__( 'Recorded under Kunaki order ID %1$s, which Kunaki reports as %2$s.', 'kunaki-woocommerce' ),
+				trim( $kunaki_order_id ),
+				$kunaki_status
+			)
+			: __( 'Recorded.', 'kunaki-woocommerce' );
 
 		// Status sync only asks Kunaki about processing orders.
 		$order      = wc_get_order( $order_id );
 		$is_tracked = $order && 'processing' === $order->get_status();
 
 		wp_send_json_success( array(
-			'message' => $is_tracked
-				? __( "Recorded. Kunaki's status and tracking for this order are now checked automatically.", 'kunaki-woocommerce' )
-				: __( "Recorded, and this order won't be sent to Kunaki again. Its tracking is only checked while the order is Processing.", 'kunaki-woocommerce' ),
+			'message' => $recorded . ' ' . ( $is_tracked
+				? __( "Kunaki's status and tracking for this order are now checked automatically.", 'kunaki-woocommerce' )
+				: __( "This order won't be sent to Kunaki again. Its tracking is only checked while the order is Processing.", 'kunaki-woocommerce' ) ),
 		) );
 	}
 }

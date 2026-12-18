@@ -777,6 +777,14 @@ case 'record_id':
  t('record_id: nothing is recorded while Kunaki cannot be reached', 'not_confirmed'===$r, $r);
  $r=[$rec($b,'12<b>'),$rec($b,''),$rec($b,'0')];
  t('record_id: something that is not an ID is refused', ['invalid_kunaki_id','invalid_kunaki_id','invalid_kunaki_id']===$r, $r);
+ // The saved password can't be decrypted, as after a change of salts. Reading it is what sets the flag, so the flag starts
+ // off here: the first click must not ask Kunaki either. The stored value is put back as it was.
+ $asked=function(){ global $wpdb; $log=maybe_unserialize($wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name='mock_kunaki_log'")); return count(array_filter((array)$log,fn($q)=>0===strpos($q,'<OrderStatus>'))); };
+ $pw=$wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name='kunaki_wc_password'");
+ $wpdb->update($wpdb->options,['option_value'=>base64_encode(random_bytes(48))],['option_name'=>'kunaki_wc_password']); wp_cache_flush(); delete_option('kunaki_wc_decrypt_failed');
+ $n=$asked(); $r=$rec($b,$kb); $flag=get_option('kunaki_wc_decrypt_failed'); $n2=$asked();
+ $wpdb->update($wpdb->options,['option_value'=>$pw],['option_name'=>'kunaki_wc_password']); wp_cache_flush(); $back=kunaki_wc_get_password();
+ t("record_id: Kunaki is not asked about an ID while the saved password can't be decrypted", 'kunaki_credentials_invalid'===$r && 'yes'===$flag && $n===$n2 && 'S3cret-Stage-Pw!'===$back && 'yes'!==get_option('kunaki_wc_decrypt_failed'), [$r,$flag,$n,$n2,$back,get_option('kunaki_wc_decrypt_failed')]);
  t('record_id: none of those changed the order or sent it', $was===$meta($b) && []===$rows($b) && 'exhausted'===$state($b) && $listed($b) && $before===$sent(), [$why($b),array_diff_assoc(array_map('serialize',$meta($b)),array_map('serialize',$was))]);
  update_option('mock_kunaki_unknown_ids',[$kb]); for($i=0;$i<8;$i++) $rec($b,$kb); delete_option('mock_kunaki_unknown_ids'); $cb=(new Kunaki_Circuit_Breaker())->get_state();
  t('record_id: eight wrong IDs in a row leave the circuit closed', 'closed'===$cb['state'], $cb);
@@ -820,7 +828,23 @@ case 'record_id':
  $x=$held(); $kx=$kid(); $o=$fresh($x); $o->update_meta_data('_kunaki_order_id',$kx); $o->save(); $before=$sent(); $r=$rec($x,$kx);
  t('record_id: an order that already carries the ID without being marked sent can record it', true===$r && $is_sent($x,$kx) && $before===$sent(), [$r,$why($x)]);
 
- foreach([$a,$b,$g,$i,$j,$k,$x] as $y) $fresh($y)->update_status('cancelled');
+ // 9. A wrong ID was recorded and that order shipped: the customer has its tracking code, and the order is completed. The ID
+ // is then changed with the command the README gives, read from the README so that the documented steps are the tested ones.
+ $w=$held(); $kw=$kid(); $kr=$kid(); $before=$sent(); $r=$rec($w,$kw);
+ $GLOBALS['mails']=[]; update_option('mock_kunaki_status','SHIPPED'); update_option('mock_kunaki_tracking',['type'=>'UPS','id'=>'1ZWRONG0000000001']); $uncache(); (new Kunaki_Order_Status_Sync())->sync_all_pending_orders();
+ $all=implode("\n",array_map(fn($m)=>(string)$m['message'],$GLOBALS['mails'])); $shipped_wrong=true===$r && false!==strpos($all,'Tracking: 1ZWRONG0000000001') && 'completed'===$fresh($w)->get_status();
+ $cmd=preg_match('/^\s*wp eval \'(\$order = wc_get_order\( 123 \);.+)\'\s*$/m',(string)file_get_contents('/src/README.md'),$m)?$m[1]:'';
+ // In a function of its own: the command's variables are not this scenario's.
+ if(''!==$cmd){ (function($php){ eval($php); })(str_replace(['wc_get_order( 123 )','"567129"'],["wc_get_order( {$w} )",'"'.$kr.'"'],$cmd)); }
+ $o=$fresh($w); $changed=''!==$cmd && $kr===(string)$o->get_meta('_kunaki_order_id') && 'yes'===$o->get_meta('_kunaki_submitted') && ''===(string)$o->get_meta('_kunaki_order_status') && ''===(string)$o->get_meta('_kunaki_tracking_id');
+ // Back to Processing, so status sync looks at it again. It is marked sent, so the move sends nothing.
+ $fresh($w)->update_status('processing'); $queue();
+ $GLOBALS['mails']=[]; update_option('mock_kunaki_tracking',['type'=>'UPS','id'=>'1ZRIGHT0000000002']); $uncache(); (new Kunaki_Order_Status_Sync())->sync_all_pending_orders();
+ update_option('mock_kunaki_status','PROCESSING'); delete_option('mock_kunaki_tracking');
+ $all=implode("\n",array_map(fn($m)=>(string)$m['message'],$GLOBALS['mails'])); $o=$fresh($w);
+ t("record_id: a wrong ID changed with the README's command sends nothing, and the next sync emails the right order's tracking code", $shipped_wrong && $changed && $before===$sent() && false!==strpos($all,'Tracking: 1ZRIGHT0000000002') && false===strpos($all,'1ZWRONG') && 'completed'===$o->get_status() && $kr===(string)$o->get_meta('_kunaki_order_id') && '1ZRIGHT0000000002'===(string)$o->get_meta('_kunaki_tracking_id'), [$shipped_wrong,$changed,$cmd,$why($w),$o->get_meta('_kunaki_tracking_id'),array_map(fn($m)=>$m['subject'],$GLOBALS['mails'])]);
+
+ foreach([$a,$b,$g,$i,$j,$k,$x,$w] as $y) $fresh($y)->update_status('cancelled');
  wp_set_current_user(0);
  if(false===$alerts_were) delete_option('kunaki_wc_alerts_enabled'); else update_option('kunaki_wc_alerts_enabled',$alerts_were);
  if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);

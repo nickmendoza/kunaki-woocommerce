@@ -835,7 +835,7 @@ class RetryQueueTest extends KunakiTestCase {
 
 		$test = $this;
 		Functions\expect( 'wp_send_json_error' )->once()->andReturnUsing( function ( $data ) use ( $test ) {
-			$test->assertStringContainsString( 'started in the last 5 minutes and has not recorded a result yet, so nothing was changed', $data['message'] );
+			$test->assertStringContainsString( 'Another request started work on this order in the last 5 minutes and has not finished: a send to Kunaki, or a Kunaki order ID being checked. Nothing was changed.', $data['message'] );
 			throw new \RuntimeException( 'wp_die' );
 		} );
 

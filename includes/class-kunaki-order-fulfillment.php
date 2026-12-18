@@ -553,9 +553,10 @@ class Kunaki_Order_Fulfillment {
 	 * Save an order as sent, under the Kunaki order ID its durable marker holds.
 	 *
 	 * Called under the order's lock. The save is read back from the database.
-	 * The marker, and the send's record if there is one, are only deleted once
-	 * the order is known to be saved: until then the marker is what stops any
-	 * sender from sending the order.
+	 * The marker, the send's record if there is one, and a failure's durable
+	 * marker if one is left are only deleted once the order is known to be
+	 * saved: until then the marker is what stops any sender from sending the
+	 * order.
 	 *
 	 * @param WC_Order $order           WooCommerce order.
 	 * @param string   $kunaki_order_id The Kunaki order ID, as the marker has it.
@@ -584,6 +585,9 @@ class Kunaki_Order_Fulfillment {
 		$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_submitted_' . $order_id ) );
 		// The send that wrote the marker may have kept its record: it is sent, so that goes too.
 		$wpdb->delete( $wpdb->options, array( 'option_name' => self::SENDING_MARKER_PREFIX . $order_id ) );
+		// So does a failure still on record. The retry cron would restore it
+		// onto an order that is sent.
+		$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_failed_' . $order_id ) );
 		return true;
 	}
 
@@ -616,11 +620,15 @@ class Kunaki_Order_Fulfillment {
 	 *
 	 * @param int    $order_id        WooCommerce order ID.
 	 * @param string $kunaki_order_id The Kunaki order ID, as the admin typed it.
+	 * @param string $kunaki_status   Set to the status Kunaki reported for the ID, once the order is saved as sent.
+	 *                                Empty when Kunaki wasn't asked: the ID was in the order's durable marker already.
 	 * @return true|WP_Error True once the order is saved as sent. Otherwise why nothing was recorded.
 	 */
-	public function record_kunaki_order_id( $order_id, $kunaki_order_id ) {
+	public function record_kunaki_order_id( $order_id, $kunaki_order_id, &$kunaki_status = '' ) {
 		$order_id        = absint( $order_id );
 		$kunaki_order_id = trim( (string) $kunaki_order_id );
+		$kunaki_status   = '';
+		$reported        = '';
 
 		// Kunaki's docs show digits. Letters and hyphens too, because nothing
 		// else here assumes a format. '0' is turned away: the order's Kunaki
@@ -635,7 +643,8 @@ class Kunaki_Order_Fulfillment {
 		if ( ! self::acquire_lock( $order_id ) ) {
 			return new \WP_Error(
 				'in_progress',
-				__( 'A send of this order to Kunaki started in the last 5 minutes and has not recorded a result yet, so nothing was changed. Reload the page in a few minutes to see where it stands.', 'kunaki-woocommerce' )
+				// Not only a send: another Record ID request holds the lock too.
+				__( 'Another request started work on this order in the last 5 minutes and has not finished: a send to Kunaki, or a Kunaki order ID being checked. Nothing was changed. Reload the page in a few minutes to see where it stands.', 'kunaki-woocommerce' )
 			);
 		}
 
@@ -713,7 +722,17 @@ class Kunaki_Order_Fulfillment {
 					);
 				}
 
-				$api    = new Kunaki_API_Client();
+				// Building the client reads the password, and that read is what
+				// flags one that can't be decrypted. So the flag is checked after
+				// it: nothing is asked with a password Kunaki would turn away.
+				$api = new Kunaki_API_Client();
+				if ( 'yes' === get_option( 'kunaki_wc_decrypt_failed' ) ) {
+					return new \WP_Error(
+						'kunaki_credentials_invalid',
+						__( 'The Kunaki password could not be decrypted, so Kunaki was not asked about this ID and nothing was changed. Re-enter your password in the Kunaki settings, then record the ID.', 'kunaki-woocommerce' )
+					);
+				}
+
 				$answer = $api->get_order_status( $kunaki_order_id );
 
 				if ( is_wp_error( $answer ) ) {
@@ -769,6 +788,8 @@ class Kunaki_Order_Fulfillment {
 				if ( $on_record !== $kunaki_order_id ) {
 					return new \WP_Error( 'save_failed', __( 'The order could not be saved. Click Record ID again.', 'kunaki-woocommerce' ) );
 				}
+
+				$reported = $answer['status'];
 			}
 
 			// What a send writes with the ID, as far as it can be known now. Not
@@ -783,10 +804,6 @@ class Kunaki_Order_Fulfillment {
 				Kunaki_Logger::error( 'A Kunaki order ID was confirmed but the order could not be saved. Its durable marker is kept.', array( 'order_id' => $order_id, 'kunaki_order_id' => $kunaki_order_id ) );
 				return new \WP_Error( 'save_failed', __( 'The order could not be saved. Click Record ID again.', 'kunaki-woocommerce' ) );
 			}
-
-			// Sent, so a failure still on record is void: restored by the retry
-			// cron, it would put the order back on the failure lists.
-			$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_failed_' . $order_id ) );
 
 			try {
 				// The third argument puts the admin's name on the note.
@@ -805,6 +822,7 @@ class Kunaki_Order_Fulfillment {
 
 			Kunaki_Logger::info( 'Kunaki order ID recorded by hand.', array( 'order_id' => $order_id, 'kunaki_order_id' => $kunaki_order_id ) );
 
+			$kunaki_status = $reported;
 			return true;
 		} finally {
 			$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_lock_' . $order_id ) );

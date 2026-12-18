@@ -628,8 +628,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->fulfillment->handle_order_processing( 100, $order );
 
 		// The marker is removed once restored, and the lock is released.
-		// The send record goes with the marker: the order is marked sent.
-		$this->assertSame( array( '_kunaki_submitted_100', '_kunaki_sending_100', '_kunaki_lock_100' ), $db->deleted );
+		// The send record goes with the marker: the order is marked sent. So
+		// does a failure's durable marker, which the retry cron would restore.
+		$this->assertSame( array( '_kunaki_submitted_100', '_kunaki_sending_100', '_kunaki_failed_100', '_kunaki_lock_100' ), $db->deleted );
 	}
 
 	public function test_fallback_marker_save_failure_leaves_marker() {
@@ -2542,7 +2543,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$sent     = array( '_kunaki_submitted' => 'yes', '_kunaki_order_id' => 'KUN555' );
 		$declined = str_replace( 'PROCESSING', 'declined', self::STATUS_ANSWER );
 		return array(
-			'another process holds the lock'    => array( 'in_progress', 'started in the last 5 minutes', self::HELD, array( '_kunaki_lock_100' => (string) ( time() + 200 ) ), self::STATUS_ANSWER, false, 0 ),
+			'another process holds the lock'    => array( 'in_progress', 'Another request started work on this order in the last 5 minutes and has not finished: a send to Kunaki, or a Kunaki order ID being checked. Nothing was changed.', self::HELD, array( '_kunaki_lock_100' => (string) ( time() + 200 ) ), self::STATUS_ANSWER, false, 0 ),
 			'the order is already sent'         => array( 'already_submitted', 'with Kunaki order ID KUN555', $sent, array(), self::STATUS_ANSWER, false, 0 ),
 			'a sent order with an old failure'  => array( 'already_submitted', 'with Kunaki order ID KUN555', $sent + self::HELD, array(), self::STATUS_ANSWER, false, 0 ),
 			'no failed send on record'          => array( 'not_failed', 'no failed send to Kunaki on record', array(), array(), self::STATUS_ANSWER, false, 0 ),
@@ -2648,7 +2649,8 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 	public function test_a_kunaki_order_id_already_on_record_from_a_send_wins_over_the_one_typed() {
 		$meta = new \ArrayObject( self::HELD );
-		$db   = $this->ready_to_record( $meta, array( '_kunaki_submitted_100' => 'KUN555', '_kunaki_sending_100' => (string) ( time() - 600 ) ) );
+		// A failure's durable marker is left as well: sent, the order has no use for it.
+		$db   = $this->ready_to_record( $meta, array( '_kunaki_submitted_100' => 'KUN555', '_kunaki_sending_100' => (string) ( time() - 600 ), '_kunaki_failed_100' => '[kunaki-permanent] An older failure.' ) );
 
 		$result = $this->fulfillment->record_kunaki_order_id( 100, '567129' );
 
@@ -2663,14 +2665,92 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 	public function test_an_id_on_record_from_a_send_stays_there_when_the_order_cannot_be_saved() {
 		$meta = new \ArrayObject( self::HELD );
-		$db   = $this->ready_to_record( $meta, array( '_kunaki_submitted_100' => 'KUN555' ) );
+		$rows = array( '_kunaki_submitted_100' => 'KUN555', '_kunaki_failed_100' => '[kunaki-permanent] An older failure.' );
+		$db   = $this->ready_to_record( $meta, $rows );
 		$this->writes_lost( '_kunaki_submitted' );
 
 		$result = $this->fulfillment->record_kunaki_order_id( 100, '567129' );
 
 		$this->assertSame( 'save_failed', $result->get_error_code() );
-		$this->assertSame( array( '_kunaki_submitted_100' => 'KUN555' ), $db->rows );
+		// Not sent as far as the database knows, so its failure stays on record too.
+		$this->assertSame( $rows, $db->rows );
 		$this->assertSame( array(), $this->note_args );
+	}
+
+	/**
+	 * Kunaki would turn the request away, and the admin would be shown its
+	 * login error as the reason the ID wasn't confirmed.
+	 */
+	public function test_kunaki_is_not_asked_about_an_id_while_the_password_cannot_be_decrypted() {
+		$meta = new \ArrayObject( self::HELD );
+		$db   = $this->ready_to_record( $meta );
+		$this->stub_options( array( 'kunaki_wc_decrypt_failed' => 'yes' ) );
+
+		$result = $this->fulfillment->record_kunaki_order_id( 100, '567129' );
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'kunaki_credentials_invalid', $result->get_error_code() );
+		$this->assertStringContainsString( 'Kunaki was not asked about this ID and nothing was changed. Re-enter your password in the Kunaki settings', $result->get_error_message() );
+		$this->assertSame( array(), $db->requests );
+		$this->assertSame( self::HELD, $meta->getArrayCopy() );
+		$this->assertSame( array(), $db->rows, 'No marker is written, and the lock is released.' );
+		$this->assertSame( 0, $this->order_saves );
+		$this->assertSame( array(), $this->note_args );
+	}
+
+	/**
+	 * Reading the password is what flags it. Checked before the client is
+	 * built, the first click after a change of salts would still ask Kunaki.
+	 */
+	public function test_kunaki_is_not_asked_on_the_first_read_of_a_password_that_cannot_be_decrypted() {
+		$meta    = new \ArrayObject( self::HELD );
+		$db      = $this->ready_to_record( $meta );
+		$options = $this->stub_options( array( 'kunaki_wc_password' => base64_encode( str_repeat( 'x', 48 ) ) ) );
+		Functions\when( 'wp_salt' )->justReturn( 'salts-that-were-changed' );
+
+		$result = $this->fulfillment->record_kunaki_order_id( 100, '567129' );
+
+		$this->assertSame( 'kunaki_credentials_invalid', $result->get_error_code() );
+		$this->assertSame( 'yes', $options['kunaki_wc_decrypt_failed'] );
+		$this->assertSame( array(), $db->requests );
+		$this->assertSame( self::HELD, $meta->getArrayCopy() );
+		$this->assertSame( array(), $db->rows );
+	}
+
+	public function test_an_id_in_the_durable_marker_is_recorded_while_the_password_cannot_be_decrypted() {
+		// Kunaki confirmed it before the save was lost, and isn't asked again.
+		$meta = new \ArrayObject();
+		$db   = $this->ready_to_record( $meta, array( '_kunaki_submitted_100' => '567129' ) );
+		$this->stub_options( array( 'kunaki_wc_decrypt_failed' => 'yes' ) );
+
+		$this->assertTrue( $this->fulfillment->record_kunaki_order_id( 100, '567129' ) );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertSame( '567129', $meta['_kunaki_order_id'] );
+		$this->assertSame( array(), $db->requests );
+		$this->assertSame( array(), $db->rows );
+	}
+
+	public function test_recording_hands_back_the_status_kunaki_reported() {
+		$meta = new \ArrayObject( self::HELD );
+		$this->ready_to_record( $meta, array(), str_replace( 'PROCESSING', 'shipped', self::STATUS_ANSWER ) );
+		$status = 'left over';
+
+		$this->assertTrue( $this->fulfillment->record_kunaki_order_id( 100, '567129', $status ) );
+		$this->assertSame( 'SHIPPED', $status );
+		// Handed back, not saved on the order: status sync saves it.
+		$this->assertArrayNotHasKey( '_kunaki_order_status', $meta->getArrayCopy() );
+	}
+
+	public function test_no_status_is_handed_back_when_the_order_is_not_saved() {
+		$meta = new \ArrayObject( self::HELD );
+		$this->ready_to_record( $meta );
+		$this->writes_lost( '_kunaki_submitted' );
+		$status = 'left over';
+
+		$result = $this->fulfillment->record_kunaki_order_id( 100, '567129', $status );
+
+		$this->assertSame( 'save_failed', $result->get_error_code() );
+		$this->assertSame( '', $status );
 	}
 
 	public function test_nothing_is_changed_when_the_durable_marker_cannot_be_written() {
@@ -2710,8 +2790,58 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	public function test_ajax_records_the_kunaki_order_id_and_says_whether_tracking_is_checked( $status, $says ) {
 		$meta = new \ArrayObject( self::HELD );
 		$db   = $this->ready_to_record( $meta, array(), self::STATUS_ANSWER, array( array( 42, 1, 0 ) ), array(), $status );
+
+		$message = $this->recorded_through_ajax( ' 567129 ' );
+
+		// The ID as it was recorded, not as it was typed.
+		$this->assertSame( 'Recorded under Kunaki order ID 567129, which Kunaki reports as PROCESSING. ' . $says, $message );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertSame( '567129', $meta['_kunaki_order_id'] );
+		$this->assertSame( array(), $db->rows );
+	}
+
+	public function record_answers_by_order_status() {
+		return array(
+			'processing' => array( 'processing', "Kunaki's status and tracking for this order are now checked automatically." ),
+			// Recorded all the same: moved back to Processing unrecorded, it would be sent again.
+			'on hold'    => array( 'on-hold', "This order won't be sent to Kunaki again. Its tracking is only checked while the order is Processing." ),
+			'completed'  => array( 'completed', "This order won't be sent to Kunaki again. Its tracking is only checked while the order is Processing." ),
+		);
+	}
+
+	/**
+	 * Kunaki's answer doesn't say whose order the ID is. A status the admin
+	 * doesn't expect of this order is the one sign of a wrong ID.
+	 */
+	public function test_ajax_names_the_status_kunaki_reported_for_the_id() {
+		$this->ready_to_record( new \ArrayObject( self::HELD ), array(), str_replace( 'PROCESSING', 'shipped', self::STATUS_ANSWER ) );
+
+		$message = $this->recorded_through_ajax( '567129' );
+
+		$this->assertStringStartsWith( 'Recorded under Kunaki order ID 567129, which Kunaki reports as SHIPPED. ', (string) $message );
+	}
+
+	public function test_ajax_names_no_status_when_kunaki_was_not_asked_again() {
+		// A second click after a lost save: the ID is in the durable marker.
+		$meta = new \ArrayObject();
+		$db   = $this->ready_to_record( $meta, array( '_kunaki_submitted_100' => '567129' ) );
+
+		$message = $this->recorded_through_ajax( '567129' );
+
+		$this->assertSame( "Recorded. Kunaki's status and tracking for this order are now checked automatically.", $message );
+		$this->assertSame( array(), $db->requests );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+	}
+
+	/**
+	 * What the Record ID request answers when it records order 100's ID.
+	 *
+	 * @param string $posted The Kunaki order ID as posted.
+	 * @return string|null The message of the success answer.
+	 */
+	private function recorded_through_ajax( $posted ) {
 		$_POST['order_id']        = '100';
-		$_POST['kunaki_order_id'] = ' 567129 ';
+		$_POST['kunaki_order_id'] = $posted;
 
 		Functions\expect( 'check_ajax_referer' )->once()->with( 'kunaki_record_order_id', 'nonce' );
 		Functions\expect( 'current_user_can' )->once()->with( 'manage_woocommerce' )->andReturn( true );
@@ -2723,19 +2853,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 		( new Kunaki_Retry_Queue() )->ajax_record_order_id();
 
-		$this->assertSame( $says, $message );
-		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
-		$this->assertSame( '567129', $meta['_kunaki_order_id'] );
-		$this->assertSame( array(), $db->rows );
-	}
-
-	public function record_answers_by_order_status() {
-		return array(
-			'processing' => array( 'processing', "Recorded. Kunaki's status and tracking for this order are now checked automatically." ),
-			// Recorded all the same: moved back to Processing unrecorded, it would be sent again.
-			'on hold'    => array( 'on-hold', "Recorded, and this order won't be sent to Kunaki again. Its tracking is only checked while the order is Processing." ),
-			'completed'  => array( 'completed', "Recorded, and this order won't be sent to Kunaki again. Its tracking is only checked while the order is Processing." ),
-		);
+		return $message;
 	}
 
 	/**
@@ -2985,8 +3103,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->fulfillment->handle_order_processing( 100, $stale );
 
 		$this->assertSame( array( 'lock', 'clean:100', 'wc_get_order:100', 'marker' ), $log->getArrayCopy() );
-		// The send record goes with the marker: the order is marked sent.
-		$this->assertSame( array( '_kunaki_submitted_100', '_kunaki_sending_100', '_kunaki_lock_100' ), $db->deleted );
+		// The send record goes with the marker: the order is marked sent. So
+		// does a failure's durable marker, which the retry cron would restore.
+		$this->assertSame( array( '_kunaki_submitted_100', '_kunaki_sending_100', '_kunaki_failed_100', '_kunaki_lock_100' ), $db->deleted );
 	}
 
 	public function test_fallback_marker_is_not_read_when_the_lock_is_taken() {
