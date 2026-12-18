@@ -382,7 +382,8 @@ class RetryQueueTest extends KunakiTestCase {
 
 		$this->assertInstanceOf( WP_Error::class, $result );
 		$this->assertSame( 'in_progress', $result->get_error_code() );
-		$this->assertStringContainsString( 'started in the last 5 minutes and has not recorded a result yet, so nothing was sent again', $result->get_error_message() );
+		// The lock can be a send, or a Kunaki order ID being checked for the order.
+		$this->assertStringContainsString( 'Another request started work on this order in the last 5 minutes and has not finished: a send to Kunaki, or a Kunaki order ID being checked. Nothing was sent.', $result->get_error_message() );
 		$this->assertSame( 0, $this->saves );
 		$this->assertSame( $meta, $this->meta, 'Nothing changed on the order, saved or not.' );
 	}
