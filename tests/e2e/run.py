@@ -1,4 +1,4 @@
-import base64,html,json,re,subprocess,sys,urllib.parse,urllib.request,http.cookiejar,time,concurrent.futures as cf
+import base64,fcntl,html,json,os,re,select,shutil,subprocess,sys,tempfile,urllib.parse,urllib.request,http.cookiejar,time,concurrent.futures as cf
 B='http://127.0.0.1:18088'; R=[]
 def wp(*a,env=None):
     cmd=['docker','exec','-e','WORDPRESS_DEBUG=1']+sum([['-e',f'{k}={v}'] for k,v in (env or {}).items()],[])+['-i','kunakistaging-cli-1','wp']+list(a)
@@ -169,6 +169,112 @@ def rest_api():
     ro=wp('eval','global $wpdb; $ck="ck_".wc_rand_hash(); $cs="cs_".wc_rand_hash(); $wpdb->insert($wpdb->prefix."woocommerce_api_keys",["user_id"=>1,"description"=>"e2e admin read-only","permissions"=>"read","consumer_key"=>wc_api_hash($ck),"consumer_secret"=>$cs,"truncated_key"=>substr($ck,-7)]); echo "$ck:$cs";')
     c,body=get('/wc-admin/options?options=kunaki_wc_password',k=ro); t('an administrator\'s read-only key is not given the password by /wc-admin/options',c in (200,403) and PW not in body,(c,body[:200]))
     wp('eval','update_option("kunaki_wc_alert_slack_webhook","");'); t('the Slack webhook URL is blank again after the REST checks',wp('option','get','kunaki_wc_alert_slack_webhook')=='')
+def record_screen():
+    # The order's own edit screen, in the storage mode the checks are in: the classic one or the HPOS one.
+    print('--- record a Kunaki order ID on the order screen')
+    scen('record_held'); st=json.loads(wp('option','get','stage_record_order','--format=json') or 'null'); oid=st['id']; U=st['url']; aj=B+'/wp-admin/admin-ajax.php'
+    kid=('8' if 'wc-orders' in U else '7')+'99001'
+    state=lambda: wp('eval',f'$o=wc_get_order({oid}); echo $o->get_meta("_kunaki_submitted")."|".$o->get_meta("_kunaki_order_id")."|".$o->get_meta("_kunaki_fulfillment_exhausted");')
+    def login(u,p):
+        b=browser(); b.open(B+'/wp-login.php').read(); b.open(urllib.request.Request(B+'/wp-login.php',data=urllib.parse.urlencode({'log':u,'pwd':p,'wp-submit':'Log In','testcookie':'1'}).encode()),timeout=60).read(); return b
+    def post(b,d):
+        try: return b.open(urllib.request.Request(aj,data=urllib.parse.urlencode(d).encode()),timeout=60).read().decode()
+        except urllib.error.HTTPError as e: return f'HTTP {e.code} '+e.read().decode()[:120]
+    b=login('admin','stagepass'); h=b.open(U,timeout=60).read().decode()
+    f=re.search(r'<input[^>]*class="kunaki-record-id"[^>]*>',h)
+    t('record_id: the order screen has the Kunaki order ID field and its button',bool(f) and 'class="button kunaki-record-button"' in h and 'Does Kunaki already have this order?' in h,U)
+    t('record_id: the field has no name, so it is never posted with the order form',bool(f) and 'name=' not in f.group(0),f and f.group(0))
+    m=re.search(r'"recordNonce":"([^"]+)"',h); non=m.group(1) if m else ''
+    t('record_id: the screen carries a nonce for the action',bool(non),h[:200])
+    d={'action':'kunaki_record_order_id','order_id':oid,'kunaki_order_id':kid,'nonce':non}
+    r=post(browser(),d); t('record_id: a request from nobody logged in is refused, and changes nothing','"success":true' not in r and state()=='||yes',(r,state()))
+    wp('eval','if(!username_exists("stagesub")) wp_insert_user(["user_login"=>"stagesub","user_pass"=>"subpass","user_email"=>"sub@example.test","role"=>"subscriber"]);')
+    r=post(login('stagesub','subpass'),d); t("record_id: a subscriber's request is refused, and changes nothing",'"success":true' not in r and state()=='||yes',(r,state()))
+    r=post(b,{**d,'nonce':'0000000000'}); t('record_id: a wrong nonce is refused, and changes nothing','"success":true' not in r and state()=='||yes',(r,state()))
+    r=post(b,{**d,'kunaki_order_id':'12<b>'}); t('record_id: markup after a number is refused, not cleaned up and recorded','"success":false' in r and 'letters, digits and hyphens' in r and state()=='||yes',(r,state()))
+    r=post(b,{**d,'kunaki_order_id':f' {kid} '}); t('record_id: the ID is recorded from the order screen','"success":true' in r and 'checked automatically' in r and state()==f'yes|{kid}|',(r,state()))
+    h=b.open(U,timeout=60).read().decode(); t('record_id: the reloaded order shows the Kunaki order ID, and the field and Retry are gone',f'</strong> {kid}</p>' in h and 'kunaki-record-id' not in h and 'kunaki-retry-button' not in h,re.findall(r'<div class="kunaki-order-info">.*?</div>',h,re.S)[:1])
+def chrome_bin():
+    # Chrome or Chromium, for the checks that run a page's own script. CHROME_BIN names one that isn't found here.
+    for c in [os.environ.get('CHROME_BIN'),'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','google-chrome','google-chrome-stable','chromium','chromium-browser']:
+        if c and (os.path.exists(c) or shutil.which(c)): return c
+    raise RuntimeError('Chrome or Chromium was not found. Install one, or name it in CHROME_BIN.')
+class Chrome:
+    # Headless Chrome, driven over its DevTools pipe: JSON messages, each ended by a NUL byte, which Chrome reads on file
+    # descriptor 3 and answers on 4. Nothing but the standard library is needed. A read that takes over a minute is an error.
+    def __init__(s):
+        exe=chrome_bin(); s.dir=tempfile.mkdtemp(); a,s.w=os.pipe(); s.r,b=os.pipe(); hi=fcntl.fcntl(a,fcntl.F_DUPFD,20); ho=fcntl.fcntl(b,fcntl.F_DUPFD,20)
+        s.p=subprocess.Popen([exe,'--headless=new','--no-sandbox','--disable-gpu','--no-first-run','--user-data-dir='+s.dir,'--remote-debugging-pipe','about:blank'],preexec_fn=lambda:(os.dup2(hi,3),os.dup2(ho,4)),close_fds=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for f in (a,b,hi,ho): os.close(f)
+        s.n=0; s.buf=b''; s.sid=None
+        s.sid=s.cmd('Target.attachToTarget',{'targetId':s.cmd('Target.createTarget',{'url':'about:blank'})['targetId'],'flatten':True})['sessionId']; s.cmd('Page.enable')
+    def read(s):
+        end=time.time()+60
+        while b'\0' not in s.buf:
+            if not select.select([s.r],[],[],max(0,end-time.time()))[0]: raise RuntimeError('Chrome did not answer within a minute.')
+            d=os.read(s.r,65536)
+            if not d: raise RuntimeError('Chrome closed its DevTools pipe.')
+            s.buf+=d
+        m,s.buf=s.buf.split(b'\0',1); return json.loads(m)
+    def cmd(s,method,params=None,until=None):
+        # Sends one command and hands back its result, once the event named in `until` (if any) has been seen as well.
+        s.n+=1; m={'id':s.n,'method':method,'params':params or {}}
+        if s.sid: m['sessionId']=s.sid
+        os.write(s.w,json.dumps(m).encode()+b'\0'); res=None; seen=until is None
+        while res is None or not seen:
+            x=s.read()
+            if x.get('id')==s.n:
+                if 'error' in x: raise RuntimeError(method+': '+json.dumps(x['error']))
+                res=x.get('result',{})
+            elif x.get('method')==until: seen=True
+        return res
+    def js(s,expr):
+        r=s.cmd('Runtime.evaluate',{'expression':expr,'returnByValue':True})
+        if 'exceptionDetails' in r: raise RuntimeError(json.dumps(r['exceptionDetails'])[:300])
+        return r['result'].get('value')
+    def open(s,url): s.cmd('Page.navigate',{'url':url},until='Page.loadEventFired')
+    def enter(s):
+        # A real key press, with the browser's own default action: in a form's text field, that posts the form.
+        k={'key':'Enter','code':'Enter','windowsVirtualKeyCode':13,'nativeVirtualKeyCode':13}
+        s.cmd('Input.dispatchKeyEvent',{**k,'type':'keyDown','text':'\r'}); s.cmd('Input.dispatchKeyEvent',{**k,'type':'keyUp'})
+    def close(s):
+        try:
+            if s.p.poll() is None: s.cmd('Browser.close')
+        except Exception: pass
+        try: s.p.wait(timeout=10)
+        except Exception: s.p.kill(); s.p.wait()
+        os.close(s.r); os.close(s.w); shutil.rmtree(s.dir,ignore_errors=True)
+def record_script():
+    # The order screen's own script, run in a browser: a click on Record ID, and the Enter key in its field. `here` is a mark
+    # left on the page before each: it is gone if the page was loaded again, which is what posting the order form does.
+    print('--- the Kunaki order ID field in a browser')
+    scen('record_held'); st=json.loads(wp('option','get','stage_record_order','--format=json') or 'null'); oid=st['id']; U=st['url']; kid=('8' if 'wc-orders' in U else '7')+'99002'
+    state=lambda: wp('eval',f'$o=wc_get_order({oid}); echo $o->get_meta("_kunaki_submitted")."|".$o->get_meta("_kunaki_order_id")."|".$o->get_meta("_kunaki_fulfillment_exhausted");')
+    jar=http.cookiejar.CookieJar(); b=urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar)); b.open(B+'/wp-login.php').read(); b.open(urllib.request.Request(B+'/wp-login.php',data=urllib.parse.urlencode({'log':'admin','pwd':'stagepass','wp-submit':'Log In','testcookie':'1'}).encode()),timeout=60).read()
+    see="JSON.stringify({here:window.kunakiE2e||0,says:(document.querySelector('.kunaki-record-result')||{}).textContent||'',busy:!!document.querySelector('.kunaki-record .spinner.is-active'),field:!!(document.querySelector('.kunaki-record-id')||{}).disabled,button:!!(document.querySelector('.kunaki-record-button')||{}).disabled,retry:!!(document.querySelector('.kunaki-retry-button')||{}).disabled,url:location.href})"
+    def look(c):
+        try: return json.loads(c.js(see))
+        except RuntimeError: return {'here':0}
+    def settle(c):
+        # What the box shows once the request has been answered, or the page has gone. Looked at once more a second later:
+        # a form that is posted takes the page with it a moment after the key press.
+        end=time.time()+30; v=look(c)
+        while time.time()<end and v.get('here') and (v.get('busy') or not v.get('says')): time.sleep(0.2); v=look(c)
+        time.sleep(1); return look(c)
+    def typed(c,text): c.js("window.kunakiE2e=1; document.querySelector('.kunaki-record-result').textContent=''; var f=document.querySelector('.kunaki-record-id'); f.value="+json.dumps(text)+"; f.focus(); 1")
+    c=None; a={}; e={}; sa=''; err=''
+    try:
+        c=Chrome()
+        for k in jar: c.cmd('Network.setCookie',{'name':k.name,'value':k.value,'domain':'127.0.0.1','path':k.path})
+        c.open(U); typed(c,'12<b>'); c.js("document.querySelector('.kunaki-record-button').click(); 1"); a=settle(c); sa=state()
+        typed(c,f' {kid} '); c.enter(); e=settle(c)
+    except Exception as x: err=repr(x)
+    finally:
+        if c: c.close()
+    print('SCREEN',a.get('says')); print('SCREEN',e.get('says'))
+    t('record_id: in a browser, a wrong ID and a click on Record ID shows the reason, and nothing is recorded',not err and a.get('here')==1 and 'letters, digits and hyphens' in a.get('says','') and not a.get('field') and not a.get('button') and not a.get('retry') and sa=='||yes',(err,a,sa))
+    t('record_id: in a browser, Enter in the field records the ID, and the answer names it and the status Kunaki reports',not err and e.get('says','').startswith(f'Recorded under Kunaki order ID {kid}, which Kunaki reports as PROCESSING.') and state()==f'yes|{kid}|',(err,e,state()))
+    t('record_id: in a browser, Enter does not post the order form, and the field, Record ID and Retry are then switched off',not err and e.get('here')==1 and e.get('url')==U and e.get('field') is True and e.get('button') is True and e.get('retry') is True,(err,e))
 def page(p):
     # A page as the admin that admin() logged in: its status and its HTML. An error page is handed back, not raised.
     try: r=urllib.request.urlopen(B+p,timeout=60); return r.status,r.read().decode()
@@ -323,6 +429,7 @@ for mode in ['disable','enable']:
     print('--- an order cancelled while the retry cron has it in its batch'); scen('cancelled_mid_batch')
     print('--- a Retry killed while it waits for Kunaki'); scen('retry_killed')
     print('--- an automatic send killed while it waits for Kunaki'); scen('send_killed')
+    print('--- the Kunaki order ID of an order Kunaki already has'); scen('record_id'); record_screen(); record_script()
     print('--- a save that fails without throwing'); scen('save_lost')
     update_screen(100 if mode=='disable' else 200)
 admin(); rest_api(); stampede()

@@ -6,6 +6,7 @@ class Kunaki_Retry_Queue {
 	public function init() {
 		add_action( 'admin_menu', array( $this, 'add_admin_page' ) );
 		add_action( 'wp_ajax_kunaki_retry_order', array( $this, 'ajax_retry_order' ) );
+		add_action( 'wp_ajax_kunaki_record_order_id', array( $this, 'ajax_record_order_id' ) );
 	}
 
 	public function add_admin_page() {
@@ -155,6 +156,60 @@ class Kunaki_Retry_Queue {
 				__( 'Order #%d submitted to Kunaki successfully.', 'kunaki-woocommerce' ),
 				$order_id
 			),
+		) );
+	}
+
+	/**
+	 * Record the Kunaki order ID an admin entered for an order Kunaki already has.
+	 */
+	public function ajax_record_order_id() {
+		check_ajax_referer( 'kunaki_record_order_id', 'nonce' );
+
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied.', 'kunaki-woocommerce' ) ) );
+		}
+
+		$order_id = absint( $_POST['order_id'] ?? 0 );
+		if ( ! $order_id ) {
+			wp_send_json_error( array( 'message' => __( 'Invalid order ID.', 'kunaki-woocommerce' ) ) );
+		}
+
+		// Not cleaned up: record_kunaki_order_id() takes letters, digits and
+		// hyphens and refuses anything else. Stripped of markup first, "12<b>"
+		// would be recorded as 12.
+		$kunaki_order_id = isset( $_POST['kunaki_order_id'] ) && is_string( $_POST['kunaki_order_id'] )
+			? wp_unslash( $_POST['kunaki_order_id'] )
+			: '';
+
+		$fulfillment   = new Kunaki_Order_Fulfillment();
+		$kunaki_status = '';
+		$result        = $fulfillment->record_kunaki_order_id( $order_id, $kunaki_order_id, $kunaki_status );
+
+		if ( is_wp_error( $result ) ) {
+			wp_send_json_error( array( 'message' => $result->get_error_message() ) );
+		}
+
+		// The ID as it was recorded, and what Kunaki says of it. Kunaki's answer
+		// doesn't say whose order it is, so a status the admin doesn't expect of
+		// this order is the one sign of a wrong ID. There is no status when the
+		// ID was in the order's durable marker already: Kunaki isn't asked again.
+		$recorded = '' !== $kunaki_status
+			? sprintf(
+				/* translators: 1: Kunaki order ID, 2: Kunaki's status for that order, such as PROCESSING or SHIPPED */
+				__( 'Recorded under Kunaki order ID %1$s, which Kunaki reports as %2$s.', 'kunaki-woocommerce' ),
+				trim( $kunaki_order_id ),
+				$kunaki_status
+			)
+			: __( 'Recorded.', 'kunaki-woocommerce' );
+
+		// Status sync only asks Kunaki about processing orders.
+		$order      = wc_get_order( $order_id );
+		$is_tracked = $order && 'processing' === $order->get_status();
+
+		wp_send_json_success( array(
+			'message' => $recorded . ' ' . ( $is_tracked
+				? __( "Kunaki's status and tracking for this order are now checked automatically.", 'kunaki-woocommerce' )
+				: __( "This order won't be sent to Kunaki again. Its tracking is only checked while the order is Processing.", 'kunaki-woocommerce' ) ),
 		) );
 	}
 }

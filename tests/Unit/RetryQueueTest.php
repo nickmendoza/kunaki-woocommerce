@@ -99,7 +99,7 @@ class RetryQueueTest extends KunakiTestCase {
 	}
 
 	protected function tear_down() {
-		unset( $GLOBALS['wpdb'], $_POST['order_id'] );
+		unset( $GLOBALS['wpdb'], $_POST['order_id'], $_POST['kunaki_order_id'] );
 		parent::tear_down();
 	}
 
@@ -267,6 +267,9 @@ class RetryQueueTest extends KunakiTestCase {
 		$this->assertStringContainsString( 'Check your Kunaki account.', $left['_kunaki_fulfillment_last_error'] );
 		// What to do either way: a Retry of an order Kunaki has makes and bills it twice.
 		$this->assertStringContainsString( "If Kunaki has the order, don't retry", $left['_kunaki_fulfillment_last_error'] );
+		// Not "complete it by hand": that leaves it unsent here, with no tracking.
+		$this->assertStringContainsString( 'Enter its Kunaki order ID on the order page instead, and its tracking will sync.', $left['_kunaki_fulfillment_last_error'] );
+		$this->assertStringNotContainsString( 'by hand', $left['_kunaki_fulfillment_last_error'] );
 		$this->assertStringContainsString( "If Kunaki doesn't have it, retry.", $left['_kunaki_fulfillment_last_error'] );
 		$this->assertNotEmpty( $left['_kunaki_fulfillment_failed_at'] );
 		// No ERROR: the retry cron must not pick it up, and the page shows the hold's message.
@@ -379,7 +382,8 @@ class RetryQueueTest extends KunakiTestCase {
 
 		$this->assertInstanceOf( WP_Error::class, $result );
 		$this->assertSame( 'in_progress', $result->get_error_code() );
-		$this->assertStringContainsString( 'started in the last 5 minutes and has not recorded a result yet, so nothing was sent again', $result->get_error_message() );
+		// The lock can be a send, or a Kunaki order ID being checked for the order.
+		$this->assertStringContainsString( 'Another request started work on this order in the last 5 minutes and has not finished: a send to Kunaki, or a Kunaki order ID being checked. Nothing was sent.', $result->get_error_message() );
 		$this->assertSame( 0, $this->saves );
 		$this->assertSame( $meta, $this->meta, 'Nothing changed on the order, saved or not.' );
 	}
@@ -753,9 +757,91 @@ class RetryQueueTest extends KunakiTestCase {
 		Functions\expect( 'add_action' )
 			->once()->with( 'admin_menu', Mockery::type( 'array' ) );
 		Functions\expect( 'add_action' )
-			->once()->with( 'wp_ajax_kunaki_retry_order', Mockery::type( 'array' ) );
+			->once()->with( 'wp_ajax_kunaki_retry_order', array( $retry_queue, 'ajax_retry_order' ) );
+		Functions\expect( 'add_action' )
+			->once()->with( 'wp_ajax_kunaki_record_order_id', array( $retry_queue, 'ajax_record_order_id' ) );
+		// Logged-in admins only: neither has a wp_ajax_nopriv_ twin.
+		Functions\expect( 'add_action' )
+			->never()->with( Mockery::pattern( '/^wp_ajax_nopriv_/' ), Mockery::any() );
 
 		$retry_queue->init();
+	}
+
+	public function test_ajax_record_order_id_rejects_missing_capability() {
+		$retry_queue = new Kunaki_Retry_Queue();
+		$_POST['order_id']        = '100';
+		$_POST['kunaki_order_id'] = '567129';
+
+		Functions\expect( 'check_ajax_referer' )->once()->with( 'kunaki_record_order_id', 'nonce' );
+		Functions\expect( 'check_ajax_referer' )->never()->with( 'kunaki_retry_order', Mockery::any() );
+		Functions\expect( 'current_user_can' )->once()->with( 'manage_woocommerce' )->andReturn( false );
+		// Nothing is read or asked for someone who may not do this.
+		Functions\expect( 'wc_get_order' )->never();
+		Functions\expect( 'wp_remote_post' )->never();
+
+		$test = $this;
+		Functions\expect( 'wp_send_json_error' )->once()->andReturnUsing( function ( $data ) use ( $test ) {
+			$test->assertSame( 'Permission denied.', $data['message'] );
+			throw new \RuntimeException( 'wp_die' );
+		} );
+
+		$this->expectException( \RuntimeException::class );
+		$retry_queue->ajax_record_order_id();
+	}
+
+	/**
+	 * @dataProvider posted_order_ids_that_are_not_ids
+	 */
+	public function test_ajax_record_order_id_rejects_a_bad_order_id( $posted ) {
+		$retry_queue = new Kunaki_Retry_Queue();
+		$_POST['kunaki_order_id'] = '567129';
+		if ( null !== $posted ) {
+			$_POST['order_id'] = $posted;
+		}
+
+		Functions\expect( 'check_ajax_referer' )->once()->with( 'kunaki_record_order_id', 'nonce' );
+		Functions\expect( 'current_user_can' )->once()->with( 'manage_woocommerce' )->andReturn( true );
+		Functions\expect( 'wc_get_order' )->never();
+		Functions\expect( 'wp_remote_post' )->never();
+
+		$test = $this;
+		Functions\expect( 'wp_send_json_error' )->once()->andReturnUsing( function ( $data ) use ( $test ) {
+			$test->assertSame( 'Invalid order ID.', $data['message'] );
+			throw new \RuntimeException( 'wp_die' );
+		} );
+
+		$this->expectException( \RuntimeException::class );
+		$retry_queue->ajax_record_order_id();
+	}
+
+	public function posted_order_ids_that_are_not_ids() {
+		return array(
+			'none'        => array( null ),
+			'zero'        => array( '0' ),
+			'not a number' => array( 'abc' ),
+		);
+	}
+
+	public function test_ajax_record_order_id_passes_on_why_nothing_was_recorded() {
+		$retry_queue = new Kunaki_Retry_Queue();
+		$_POST['order_id']        = '100';
+		$_POST['kunaki_order_id'] = '567129';
+
+		Functions\expect( 'check_ajax_referer' )->once()->with( 'kunaki_record_order_id', 'nonce' );
+		Functions\expect( 'current_user_can' )->once()->with( 'manage_woocommerce' )->andReturn( true );
+		// Another process has the order.
+		$this->mock_wpdb_lock( false );
+		Functions\expect( 'wp_remote_post' )->never();
+		Functions\expect( 'wp_send_json_success' )->never();
+
+		$test = $this;
+		Functions\expect( 'wp_send_json_error' )->once()->andReturnUsing( function ( $data ) use ( $test ) {
+			$test->assertStringContainsString( 'Another request started work on this order in the last 5 minutes and has not finished: a send to Kunaki, or a Kunaki order ID being checked. Nothing was changed.', $data['message'] );
+			throw new \RuntimeException( 'wp_die' );
+		} );
+
+		$this->expectException( \RuntimeException::class );
+		$retry_queue->ajax_record_order_id();
 	}
 
 	public function test_render_page_empty_shows_no_failed_orders() {

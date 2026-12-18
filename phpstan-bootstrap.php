@@ -161,6 +161,8 @@ class WP_CLI {
 function wc_get_order( int $id ) { return null; }
 /** @return \WC_Order[] */
 function wc_get_orders( array $args ): array { return []; }
+/** @return array<string, string> */
+function wc_get_order_statuses(): array { return []; }
 function wc_get_logger(): object { return new class { public function log( string $level, string $message, array $context = [] ): void {} public function error( string $message, array $context = [] ): void {} }; }
 function WC(): WooCommerce { return new WooCommerce(); }
 
@@ -245,7 +247,8 @@ class WC_Order {
 	public function update_meta_data( string $key, $value ): void {}
 	public function save(): void {}
 	public function save_meta_data(): void {}
-	public function add_order_note( string $note, bool $is_customer_note = false ): void {}
+	public function add_order_note( string $note, bool $is_customer_note = false, bool $added_by_user = false ): void {}
+	public function get_order_number(): string { return ''; }
 	/** @return WC_Order_Item_Product[] */
 	public function get_items(): array { return []; }
 	public function get_qty_refunded_for_item( int $item_id, string $item_type = 'line_item' ): int { return 0; }

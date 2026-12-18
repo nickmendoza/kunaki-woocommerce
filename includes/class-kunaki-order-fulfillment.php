@@ -419,7 +419,7 @@ class Kunaki_Order_Fulfillment {
 			Kunaki_Logger::error( 'Kunaki returned success but no Order ID. Holding it.', array( 'order_id' => $order_id ) );
 			$this->hold_send_of_unknown_outcome(
 				$order,
-				__( "Kunaki answered that it accepted this order but sent no Kunaki order ID, so it is not known whether Kunaki has it. It won't be sent again automatically. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Complete this order by hand; its tracking won't sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' )
+				__( "Kunaki answered that it accepted this order but sent no Kunaki order ID, so it is not known whether Kunaki has it. It won't be sent again automatically. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Enter its Kunaki order ID on the order page instead, and its tracking will sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' )
 			);
 			return;
 		}
@@ -472,7 +472,8 @@ class Kunaki_Order_Fulfillment {
 					// resubmitted until it expires and someone intervenes.
 					// Kunaki has the order, and this log is the only place its ID
 					// is kept: the order is held as an interrupted send once the
-					// lock expires, and the admin looks it up at Kunaki.
+					// lock expires, and the admin looks it up at Kunaki and
+					// records it on the order (record_kunaki_order_id()).
 					Kunaki_Logger::error( 'CATASTROPHIC — Could not write durable marker. Lock retained.', array( 'order_id' => $order_id, 'kunaki_order_id' => $result ) );
 					$retain_lock = true;
 					return;
@@ -530,13 +531,62 @@ class Kunaki_Order_Fulfillment {
 	 *
 	 * @param WC_Order $order           WooCommerce order.
 	 * @param string   $kunaki_order_id The marker's value: the Kunaki order ID.
+	 * @return bool Whether the order is now saved as sent.
 	 */
 	private function restore_submitted_marker( $order, $kunaki_order_id ) {
+		Kunaki_Logger::info( 'Found fallback submitted marker, restoring meta.', array( 'order_id' => $order->get_id(), 'kunaki_order_id' => $kunaki_order_id ) );
+		if ( ! $this->save_as_sent( $order, $kunaki_order_id ) ) {
+			return false;
+		}
+		try {
+			$order->add_order_note(
+				sprintf(
+					/* translators: %s: Kunaki order ID */
+					__( 'Order submitted to Kunaki successfully. Kunaki Order ID: %s (recovered from fallback marker)', 'kunaki-woocommerce' ),
+					$kunaki_order_id
+				),
+				false
+			);
+		} catch ( \Throwable $_ ) {
+			// The order is saved as sent. The note is best effort.
+		}
+		return true;
+	}
+
+	/**
+	 * Save an order as sent, under the Kunaki order ID its durable marker holds.
+	 *
+	 * Called under the order's lock. The ID is saved first, on its own, and
+	 * read back from the database. Only then is the order marked sent, and
+	 * that save is read back too. An order marked sent without its ID is one
+	 * nothing looks at again: no sender, no status sync, and no Kunaki box on
+	 * its page, so the ID in its marker would never be read.
+	 *
+	 * The marker, the send's record if there is one, and a failure's durable
+	 * marker if one is left are only deleted once the order is known to be
+	 * saved: until then the marker is what stops any sender from sending the
+	 * order.
+	 *
+	 * @param WC_Order $order           WooCommerce order.
+	 * @param string   $kunaki_order_id The Kunaki order ID, as the marker has it.
+	 * @return bool Whether the order is in the database as sent.
+	 */
+	private function save_as_sent( $order, $kunaki_order_id ) {
 		global $wpdb;
 		$order_id = $order->get_id();
 
-		Kunaki_Logger::info( 'Found fallback submitted marker, restoring meta.', array( 'order_id' => $order_id, 'kunaki_order_id' => $kunaki_order_id ) );
 		$order->update_meta_data( self::META_KUNAKI_ORDER_ID, $kunaki_order_id );
+		try {
+			$order->save_meta_data();
+			if ( ! static::saved_as( $order_id, array( self::META_KUNAKI_ORDER_ID => $kunaki_order_id ) ) ) {
+				throw new \RuntimeException( 'The Kunaki order ID was not in the database after saving.' );
+			}
+		} catch ( \Throwable $_ ) {
+			// Not marked sent, so the order is as it was: held or retrying, with
+			// its marker. The next attempt starts here again.
+			return false;
+		}
+
 		$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
 		$order->delete_meta_data( self::META_FULFILLMENT_ERROR );
 		$order->delete_meta_data( self::META_FULFILLMENT_FAILED );
@@ -550,19 +600,276 @@ class Kunaki_Order_Fulfillment {
 			}
 		} catch ( \Throwable $_ ) {
 			// Still can't save, or the save didn't land — leave the marker for the next attempt.
-			return;
+			return false;
 		}
 		$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_submitted_' . $order_id ) );
 		// The send that wrote the marker may have kept its record: it is sent, so that goes too.
 		$wpdb->delete( $wpdb->options, array( 'option_name' => self::SENDING_MARKER_PREFIX . $order_id ) );
-		$order->add_order_note(
-			sprintf(
-				/* translators: %s: Kunaki order ID */
-				__( 'Order submitted to Kunaki successfully. Kunaki Order ID: %s (recovered from fallback marker)', 'kunaki-woocommerce' ),
-				$kunaki_order_id
-			),
-			false
-		);
+		// So does a failure still on record. The retry cron would restore it
+		// onto an order that is sent.
+		$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_failed_' . $order_id ) );
+		return true;
+	}
+
+	/**
+	 * Record the Kunaki order ID of an order that Kunaki already has.
+	 *
+	 * For an order whose send failed or was held, when the admin has found it in
+	 * their Kunaki account: a send that died, a success answer with no order
+	 * ID, a request that timed out after Kunaki took it. Kunaki is asked for
+	 * the ID's status first, and nothing is changed unless it answers with one.
+	 * The order is then marked sent, so status sync takes it from there and no
+	 * sender ever sends it.
+	 *
+	 * The lock is held from before the order is read until it is saved, the
+	 * request to Kunaki included: the retry cron and Retry leave a locked order
+	 * alone, so none of them can send it while the ID is being checked.
+	 *
+	 * The ID goes into the order's durable submitted marker before the order is
+	 * saved, the way a send records an order Kunaki accepted and couldn't be
+	 * saved. If the save is lost, or this process dies, the marker is what the
+	 * next sender finds under the lock: it marks the order sent instead of
+	 * sending it.
+	 *
+	 * Kunaki's status isn't saved. Status sync skips an order whose stored
+	 * status is the one Kunaki reports, so an order that has already shipped
+	 * would never get its tracking email.
+	 *
+	 * Any order status is accepted. Requiring "processing" would have an admin
+	 * move a held order there first, and that status change sends it.
+	 *
+	 * @param int    $order_id        WooCommerce order ID.
+	 * @param string $kunaki_order_id The Kunaki order ID, as the admin typed it.
+	 * @param string $kunaki_status   Set to the status Kunaki reported for the ID, once the order is saved as sent.
+	 *                                Empty when Kunaki wasn't asked: the ID was in the order's durable marker already.
+	 * @return true|WP_Error True once the order is saved as sent. Otherwise why nothing was recorded.
+	 */
+	public function record_kunaki_order_id( $order_id, $kunaki_order_id, &$kunaki_status = '' ) {
+		$order_id        = absint( $order_id );
+		$kunaki_order_id = trim( (string) $kunaki_order_id );
+		$kunaki_status   = '';
+		$reported        = '';
+
+		// Kunaki's docs show digits. Letters and hyphens too, because nothing
+		// else here assumes a format. '0' is turned away: the order's Kunaki
+		// box and status sync both read it as no ID at all.
+		if ( '0' === $kunaki_order_id || 1 !== preg_match( '/\A[A-Za-z0-9-]{1,64}\z/', $kunaki_order_id ) ) {
+			return new \WP_Error(
+				'invalid_kunaki_id',
+				__( 'Enter the Kunaki order ID as it is shown in your Kunaki account. It can only have letters, digits and hyphens.', 'kunaki-woocommerce' )
+			);
+		}
+
+		if ( ! self::acquire_lock( $order_id ) ) {
+			return new \WP_Error(
+				'in_progress',
+				// Not only a send: another Record ID request holds the lock too.
+				__( 'Another request started work on this order in the last 5 minutes and has not finished: a send to Kunaki, or a Kunaki order ID being checked. Nothing was changed. Reload the page in a few minutes to see where it stands.', 'kunaki-woocommerce' )
+			);
+		}
+
+		global $wpdb;
+		$marker_option = '_kunaki_submitted_' . $order_id;
+
+		try {
+			// Read under the lock, past the cache: a send may have ended since
+			// the page was loaded.
+			$order = self::read_order_from_db( $order_id );
+			if ( ! $order ) {
+				return new \WP_Error( 'invalid_order', __( 'Order not found.', 'kunaki-woocommerce' ) );
+			}
+
+			if ( 'yes' === $order->get_meta( self::META_KUNAKI_SUBMITTED ) ) {
+				return new \WP_Error(
+					'already_submitted',
+					sprintf(
+						/* translators: %s: Kunaki order ID */
+						__( 'This order is already recorded as sent to Kunaki, with Kunaki order ID %s. Reload the page to see it.', 'kunaki-woocommerce' ),
+						(string) $order->get_meta( self::META_KUNAKI_ORDER_ID )
+					)
+				);
+			}
+
+			// A marker that is there already is Kunaki's own answer to a send, or
+			// an ID this method confirmed when its save was lost.
+			$on_record = (string) $wpdb->get_var( $wpdb->prepare(
+				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+				$marker_option
+			) );
+
+			if ( '' !== $on_record && $on_record !== $kunaki_order_id ) {
+				// The ID on record wins over the one typed.
+				if ( ! $this->restore_submitted_marker( $order, $on_record ) ) {
+					return new \WP_Error( 'save_failed', __( 'The order could not be saved. Click Record ID again.', 'kunaki-woocommerce' ) );
+				}
+				return new \WP_Error(
+					'already_submitted',
+					sprintf(
+						/* translators: %s: Kunaki order ID */
+						__( 'This order already had Kunaki order ID %s on record, from a send or from an earlier Record ID. That ID was kept, and the order is now recorded as sent. Reload the page to see it.', 'kunaki-woocommerce' ),
+						$on_record
+					)
+				);
+			}
+
+			if ( '' === $on_record ) {
+				// Only an order with a failed or held send on record. That leaves
+				// out a refund, and an order the plugin has never tried to send.
+				if ( ! in_array( self::get_failure_state( $order ), array( 'retrying', 'exhausted' ), true ) ) {
+					return new \WP_Error(
+						'not_failed',
+						__( 'This order has no failed send to Kunaki on record, so there is no Kunaki order ID to record for it.', 'kunaki-woocommerce' )
+					);
+				}
+
+				// A typing mistake that lands on another order's ID would email that
+				// order's tracking code to this order's customer. An order in the
+				// trash counts: it can be restored. WooCommerce leaves the trash out
+				// unless it is asked for.
+				$others = wc_get_orders( array(
+					'status'     => array_merge( array_keys( wc_get_order_statuses() ), array( 'trash' ) ),
+					'meta_key'   => self::META_KUNAKI_ORDER_ID,
+					'meta_value' => $kunaki_order_id,
+					'exclude'    => array( $order_id ),
+					'limit'      => 1,
+				) );
+				// The number of the order that has the ID. Null while none is known to.
+				$used_by = empty( $others ) ? null : (string) $others[0]->get_order_number();
+
+				// So does an order Kunaki accepted that couldn't be saved: its ID is
+				// only in its durable marker until it is.
+				if ( null === $used_by ) {
+					$other_marker = (string) $wpdb->get_var( $wpdb->prepare(
+						"SELECT option_name FROM {$wpdb->options} WHERE option_name LIKE %s AND option_name <> %s AND option_value = %s LIMIT 1",
+						$wpdb->esc_like( '_kunaki_submitted_' ) . '%',
+						$marker_option,
+						$kunaki_order_id
+					) );
+					if ( '' !== $other_marker ) {
+						$other_id = (int) substr( $other_marker, strlen( '_kunaki_submitted_' ) );
+						$other    = wc_get_order( $other_id );
+						// A marker can outlive its order. The ID was still that order's.
+						$used_by = $other ? (string) $other->get_order_number() : (string) $other_id;
+					}
+				}
+
+				if ( null !== $used_by ) {
+					return new \WP_Error(
+						'id_in_use',
+						sprintf(
+							/* translators: 1: Kunaki order ID, 2: WooCommerce order number */
+							__( 'Kunaki order ID %1$s is already recorded on order #%2$s, so nothing was changed. Check the ID.', 'kunaki-woocommerce' ),
+							$kunaki_order_id,
+							$used_by
+						)
+					);
+				}
+
+				// Building the client reads the password, and that read is what
+				// flags one that can't be decrypted. So the flag is checked after
+				// it: nothing is asked with a password Kunaki would turn away.
+				$api = new Kunaki_API_Client();
+				if ( 'yes' === get_option( 'kunaki_wc_decrypt_failed' ) ) {
+					return new \WP_Error(
+						'kunaki_credentials_invalid',
+						__( 'The Kunaki password could not be decrypted, so Kunaki was not asked about this ID and nothing was changed. Re-enter your password in the Kunaki settings, then record the ID.', 'kunaki-woocommerce' )
+					);
+				}
+
+				$answer = $api->get_order_status( $kunaki_order_id );
+
+				if ( is_wp_error( $answer ) ) {
+					return new \WP_Error(
+						'not_confirmed',
+						sprintf(
+							/* translators: 1: Kunaki order ID, 2: what Kunaki or the request answered */
+							__( 'Kunaki did not confirm order ID %1$s, so nothing was changed. The answer was: %2$s', 'kunaki-woocommerce' ),
+							$kunaki_order_id,
+							$answer->get_error_message()
+						)
+					);
+				}
+
+				// Kunaki names the order it reports on. One that names no status,
+				// or another order, hasn't confirmed this ID.
+				if ( '' === $answer['status'] || ( '' !== $answer['order_id'] && $answer['order_id'] !== $kunaki_order_id ) ) {
+					return new \WP_Error(
+						'not_confirmed',
+						sprintf(
+							/* translators: %s: Kunaki order ID */
+							__( 'Kunaki did not confirm order ID %s, so nothing was changed.', 'kunaki-woocommerce' ),
+							$kunaki_order_id
+						)
+					);
+				}
+
+				// Kunaki won't make a declined order. Recorded, this one would be
+				// put on hold by the next sync, to be moved back and resubmitted.
+				if ( 'DECLINED' === $answer['status'] ) {
+					return new \WP_Error(
+						'declined',
+						sprintf(
+							/* translators: %s: Kunaki order ID */
+							__( 'Kunaki declined its order %s, so it will not be made. Nothing was changed. Retry this order to send it to Kunaki again.', 'kunaki-woocommerce' ),
+							$kunaki_order_id
+						)
+					);
+				}
+
+				// Before the order is touched. Read back rather than trusting the
+				// insert's count: without the marker, a lost save below would leave
+				// an order Kunaki has with nothing to stop it being sent.
+				$wpdb->query( $wpdb->prepare(
+					"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+					$marker_option,
+					$kunaki_order_id
+				) );
+				$on_record = (string) $wpdb->get_var( $wpdb->prepare(
+					"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+					$marker_option
+				) );
+				if ( $on_record !== $kunaki_order_id ) {
+					return new \WP_Error( 'save_failed', __( 'The order could not be saved. Click Record ID again.', 'kunaki-woocommerce' ) );
+				}
+
+				$reported = $answer['status'];
+			}
+
+			// What a send writes with the ID, as far as it can be known now. Not
+			// when it was sent: that isn't known, and the delivery estimate
+			// leaves out an order without it.
+			list( , $has_non_kunaki ) = $this->get_kunaki_products( $order );
+			$order->update_meta_data( '_kunaki_all_items', $has_non_kunaki ? 'no' : 'yes' );
+			$order->update_meta_data( self::META_ADDRESS_HASH, self::get_address_hash( $order ) );
+
+			if ( ! $this->save_as_sent( $order, $kunaki_order_id ) ) {
+				// The marker stays. Another click, or the next sender, saves the order from it.
+				Kunaki_Logger::error( 'A Kunaki order ID was confirmed but the order could not be saved. Its durable marker is kept.', array( 'order_id' => $order_id, 'kunaki_order_id' => $kunaki_order_id ) );
+				return new \WP_Error( 'save_failed', __( 'The order could not be saved. Click Record ID again.', 'kunaki-woocommerce' ) );
+			}
+
+			try {
+				// The third argument puts the admin's name on the note.
+				$order->add_order_note(
+					sprintf(
+						/* translators: %s: Kunaki order ID */
+						__( 'Kunaki order ID %s was entered by hand and confirmed with Kunaki. This order is now recorded as sent to Kunaki.', 'kunaki-woocommerce' ),
+						$kunaki_order_id
+					),
+					false,
+					true
+				);
+			} catch ( \Throwable $_ ) {
+				// The order is saved as sent. The note is best effort.
+			}
+
+			Kunaki_Logger::info( 'Kunaki order ID recorded by hand.', array( 'order_id' => $order_id, 'kunaki_order_id' => $kunaki_order_id ) );
+
+			$kunaki_status = $reported;
+			return true;
+		} finally {
+			$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_lock_' . $order_id ) );
+		}
 	}
 
 	/**
@@ -582,7 +889,7 @@ class Kunaki_Order_Fulfillment {
 			$order,
 			sprintf(
 				/* translators: %s: date and time the send started, in the site's timezone */
-				__( "An automatic send of this order to Kunaki started at %s and stopped before Kunaki's answer was recorded, so it is not known whether Kunaki received it. It won't be sent again automatically. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Complete this order by hand; its tracking won't sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' ),
+				__( "An automatic send of this order to Kunaki started at %s and stopped before Kunaki's answer was recorded, so it is not known whether Kunaki received it. It won't be sent again automatically. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Enter its Kunaki order ID on the order page instead, and its tracking will sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' ),
 				wp_date( 'Y-m-d H:i', $started )
 			)
 		);
@@ -901,13 +1208,15 @@ class Kunaki_Order_Fulfillment {
 		}
 
 		// Another process is sending it: a second click, a Retry that was killed
-		// within the lock's 5 minutes, or the retry cron. Nothing may be written
-		// here: the hold below would overwrite the start time of the Retry that
-		// may have reached Kunaki, and a copy loaded before it could not clear it.
+		// within the lock's 5 minutes, or the retry cron. Or a Kunaki order ID is
+		// being checked for it (record_kunaki_order_id()), which holds the same
+		// lock. Nothing may be written here: the hold below would overwrite the
+		// start time of the Retry that may have reached Kunaki, and a copy loaded
+		// before it could not clear it.
 		if ( self::submission_in_progress( $order_id ) ) {
 			return new \WP_Error(
 				'in_progress',
-				__( 'A send of this order to Kunaki started in the last 5 minutes and has not recorded a result yet, so nothing was sent again. Reload the page in a few minutes to see where it stands.', 'kunaki-woocommerce' )
+				__( 'Another request started work on this order in the last 5 minutes and has not finished: a send to Kunaki, or a Kunaki order ID being checked. Nothing was sent. Reload the page in a few minutes to see where it stands.', 'kunaki-woocommerce' )
 			);
 		}
 
@@ -980,7 +1289,7 @@ class Kunaki_Order_Fulfillment {
 		$order->update_meta_data( self::META_FULFILLMENT_EXHAUSTED, 'yes' );
 		$order->update_meta_data( self::META_FULFILLMENT_LAST_ERROR, sprintf(
 			/* translators: %s: date and time the Retry was started, in the site's timezone */
-			__( "A Retry of this order was started at %s and has not recorded a result. If that was more than a few minutes ago, the Retry was interrupted and it is not known whether Kunaki received the order. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Complete this order by hand; its tracking won't sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' ),
+			__( "A Retry of this order was started at %s and has not recorded a result. If that was more than a few minutes ago, the Retry was interrupted and it is not known whether Kunaki received the order. Check your Kunaki account. If Kunaki has the order, don't retry: it would be made and billed twice. Enter its Kunaki order ID on the order page instead, and its tracking will sync. If Kunaki doesn't have it, retry.", 'kunaki-woocommerce' ),
 			wp_date( 'Y-m-d H:i' )
 		) );
 		$order->update_meta_data( self::META_FULFILLMENT_FAILED, gmdate( 'c' ) );
@@ -1734,8 +2043,41 @@ class Kunaki_Order_Fulfillment {
 					. esc_html( $failed_at ) . '</p>';
 			}
 			self::render_retry_control( $order, __( 'Retry Submission', 'kunaki-woocommerce' ) );
+			if ( in_array( $failure_state, array( 'retrying', 'exhausted' ), true ) ) {
+				self::render_record_control( $order );
+			}
 		}
 
+		echo '</div>';
+	}
+
+	/**
+	 * Render the field for the Kunaki order ID of an order Kunaki already has.
+	 *
+	 * Shown whatever the order's status: see record_kunaki_order_id(). The
+	 * field has no name, so it is never posted with the order's own form, and
+	 * the button is not a submit button.
+	 *
+	 * @param WC_Order $order WooCommerce order with a failed or held send.
+	 */
+	private static function render_record_control( $order ) {
+		$field_id = 'kunaki-record-id-' . $order->get_id();
+
+		echo '<div class="kunaki-record">';
+		echo '<p><label for="' . esc_attr( $field_id ) . '"><strong>'
+			. esc_html__( 'Does Kunaki already have this order?', 'kunaki-woocommerce' ) . '</strong></label></p>';
+		echo '<p class="description">'
+			. esc_html__( "Don't retry it: it would be made and billed twice. Enter its Kunaki order ID instead, and its status and tracking will sync.", 'kunaki-woocommerce' )
+			. '</p>';
+		echo '<p class="kunaki-record-fields">';
+		echo '<input type="text" id="' . esc_attr( $field_id ) . '" class="kunaki-record-id" autocomplete="off" placeholder="'
+			. esc_attr__( 'Kunaki order ID', 'kunaki-woocommerce' ) . '" />';
+		echo ' <button type="button" class="button kunaki-record-button" data-order-id="'
+			. esc_attr( (string) $order->get_id() ) . '">'
+			. esc_html__( 'Record ID', 'kunaki-woocommerce' ) . '</button>';
+		echo ' <span class="kunaki-record-spinner spinner"></span>';
+		echo '</p>';
+		echo '<span class="kunaki-record-result" role="status"></span>';
 		echo '</div>';
 	}
 }

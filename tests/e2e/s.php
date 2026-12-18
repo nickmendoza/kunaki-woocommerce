@@ -709,6 +709,178 @@ case 'send_killed':
  foreach($was as $opt=>$v){ if(false===$v) delete_option($opt); else update_option($opt,$v); }
  if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
  break;
+case 'record_id':
+ // An order the plugin is holding, or still retrying, that Kunaki turns out to have. The admin enters its Kunaki order
+ // ID on the order page. Kunaki is asked about that ID first. Then the order is marked sent, so nothing sends it again
+ // and status sync takes over. An ID that isn't confirmed changes nothing.
+ global $wpdb; $M=\Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled()?'8':'7';
+ // The catch-up scenarios leave a long break on record, which would hold the retrying order for a different reason.
+ $gap=get_option('kunaki_wc_catch_up_last_gap'); delete_option('kunaki_wc_catch_up_last_gap');
+ // Each hold here raises an alert. Off, so no alert job is left queued for a later scenario.
+ $alerts_were=get_option('kunaki_wc_alerts_enabled'); update_option('kunaki_wc_alerts_enabled','no');
+ update_option('mock_kunaki_mode','ok'); update_option('mock_kunaki_status','PROCESSING'); delete_option('mock_kunaki_tracking'); delete_option('mock_kunaki_unknown_ids'); delete_option('kunaki_wc_circuit_breaker');
+ foreach(wc_get_orders(['status'=>['processing'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $q) ActionScheduler::store()->cancel_action($q);
+ // The order note carries the name of the admin who entered the ID.
+ wp_set_current_user(1);
+ $GLOBALS['mails']=[]; add_filter('pre_wp_mail',function($r,$a){ $GLOBALS['mails'][]=$a; return true; },10,2);
+ $fresh=function($id){ WC_Cache_Helper::invalidate_cache_group('orders'); clean_post_cache($id); return wc_get_order($id); };
+ $listed=function($id){ return in_array($id,array_map(fn($o)=>$o->get_id(),(new Kunaki_Retry_Queue())->get_failed_orders()),true); };
+ // Read from the database: a killed process writes the mock's log too, and this process caches options.
+ $sent=function(){ global $wpdb; $log=maybe_unserialize($wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name='mock_kunaki_log'")); return count(array_filter((array)$log,fn($b)=>false!==strpos($b,'<Order>'))); };
+ // delete_option() leaves the option marked missing in this process's cache. A request from this process would then have
+ // the mock read an empty log and write it back over what was logged before.
+ $uncache=function(){ wp_cache_delete('mock_kunaki_log','options'); wp_cache_delete('notoptions','options'); };
+ $queue=function() use($uncache){ $uncache(); run_queue(); };
+ $cron=function() use($uncache){ $uncache(); WC_Cache_Helper::invalidate_cache_group('orders'); do_action('kunaki_wc_retry_failed_orders'); };
+ $rows=function($id){ global $wpdb; return $wpdb->get_col($wpdb->prepare("SELECT option_name FROM {$wpdb->options} WHERE option_name IN (%s,%s,%s,%s) ORDER BY option_name","_kunaki_failed_{$id}","_kunaki_lock_{$id}","_kunaki_sending_{$id}","_kunaki_submitted_{$id}")); };
+ // Kunaki order IDs nothing else on the site has: the mock's own (KUN1, KUN2, ...) start again in every scenario.
+ $n=0; $kid=function() use(&$n,$M){ return $M.str_pad((string)++$n,5,'0',STR_PAD_LEFT); };
+ // true, or the code of the reason nothing was recorded.
+ $rec=function($id,$k) use($uncache){ $uncache(); $r=(new Kunaki_Order_Fulfillment())->record_kunaki_order_id($id,$k); return is_wp_error($r)?$r->get_error_code():$r; };
+ $state=function($id) use($fresh){ return Kunaki_Order_Fulfillment::get_failure_state($fresh($id)); };
+ $is_sent=function($id,$k) use($fresh,$rows,$listed){ $o=$fresh($id); return 'yes'===$o->get_meta('_kunaki_submitted') && $k===(string)$o->get_meta('_kunaki_order_id') && null===Kunaki_Order_Fulfillment::get_failure_state($o) && []===$rows($id) && !$listed($id); };
+ $why=function($id) use($fresh,$rows,$listed,$sent){ $o=$fresh($id); return [$sent(),$o->get_status(),$o->get_meta('_kunaki_submitted'),$o->get_meta('_kunaki_order_id'),Kunaki_Order_Fulfillment::get_failure_state($o),$rows($id),$listed($id)]; };
+ $meta=function($id) use($fresh){ $m=[]; foreach($fresh($id)->get_meta_data() as $d){ $m[$d->key]=$d->value; } ksort($m); return $m; };
+ // Held because Kunaki answered success with no order ID: it most likely has the order.
+ $held=function() use($ids,$queue){ update_option('mock_kunaki_mode','no_id'); $id=mk($ids['disc'],0,'processing'); $o=wc_get_order($id); $o->set_billing_email('shopper@example.test'); $o->save(); $queue(); update_option('mock_kunaki_mode','ok'); return $id; };
+ $bounce=function($id) use($fresh,$queue){ $fresh($id)->update_status('on-hold'); $fresh($id)->update_status('processing'); $queue(); };
+ delete_option('mock_kunaki_log');
+
+ // 1. The usual case.
+ $a=$held(); $ka=$kid(); $before=$sent(); $was_held='exhausted'===$state($a)&&$listed($a); $r=$rec($a," $ka "); $o=$fresh($a);
+ t('record_id: a held order is marked sent under the ID Kunaki confirmed, and nothing is sent', $was_held && true===$r && $is_sent($a,$ka) && 'yes'===$o->get_meta('_kunaki_all_items') && ''!==(string)$o->get_meta('_kunaki_address_hash') && $before===$sent(), [$was_held,$r,$why($a)]);
+ // Left for status sync, which skips an order whose saved status is the one Kunaki reports.
+ t("record_id: Kunaki's status is not saved with it", ''===(string)$o->get_meta('_kunaki_order_status'), $o->get_meta('_kunaki_order_status'));
+ $by=''; foreach(wc_get_order_notes(['order_id'=>$a,'type'=>'internal']) as $q){ if(false!==strpos($q->content,"Kunaki order ID {$ka} was entered by hand and confirmed with Kunaki")) $by=$q->added_by; }
+ t('record_id: an order note names the ID and the admin who entered it', 'admin'===$by, [$by,array_map(fn($q)=>$q->content,wc_get_order_notes(['order_id'=>$a,'type'=>'internal']))]);
+ $bounce($a);
+ t('record_id: after that, On hold and back to Processing sends nothing', $before===$sent() && $is_sent($a,$ka), $why($a));
+ $GLOBALS['mails']=[]; update_option('mock_kunaki_status','SHIPPED'); update_option('mock_kunaki_tracking',['type'=>'UPS','id'=>'1Z999AA10123456784']);
+ (new Kunaki_Order_Status_Sync())->sync_all_pending_orders();
+ update_option('mock_kunaki_status','PROCESSING'); delete_option('mock_kunaki_tracking');
+ $all=implode("\n",array_map(fn($m)=>(string)$m['message'],$GLOBALS['mails']));
+ t('record_id: the next status sync emails the tracking code and completes the order', false!==strpos($all,'Carrier: UPS, Tracking: 1Z999AA10123456784') && 'completed'===$fresh($a)->get_status(), [$fresh($a)->get_status(),array_map(fn($m)=>$m['subject'],$GLOBALS['mails'])]);
+
+ // 2. IDs that aren't recorded. $c stands for another order's ID, on an order that is no longer open.
+ $b=$held(); $before=$sent(); $was=$meta($b); $kb=$kid(); $kc=$kid();
+ $c=mk($ids['disc']); $oc=wc_get_order($c); $oc->update_meta_data('_kunaki_order_id',$kc); $oc->update_meta_data('_kunaki_submitted','yes'); $oc->save(); $oc->update_status('cancelled');
+ update_option('mock_kunaki_unknown_ids',[$kb]); $r=$rec($b,$kb); delete_option('mock_kunaki_unknown_ids');
+ t('record_id: an ID Kunaki has no order for is refused', 'not_confirmed'===$r, $r);
+ $r=[$rec($b,$ka),$rec($b,$kc)];
+ t("record_id: another order's ID is refused, whatever that order's status (completed, cancelled)", ['id_in_use','id_in_use']===$r, $r);
+ update_option('mock_kunaki_status','DECLINED'); $r=$rec($b,$kb); update_option('mock_kunaki_status','PROCESSING');
+ t('record_id: the ID of an order Kunaki declined is refused', 'declined'===$r, $r);
+ $wpdb->insert($wpdb->options,['option_name'=>"_kunaki_lock_{$b}",'option_value'=>(string)(time()+300),'autoload'=>'no']); $r=$rec($b,$kb); $locked=$rows($b); $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_lock_{$b}"]);
+ t("record_id: nothing is recorded while another process holds the order's lock, and that lock is left alone", 'in_progress'===$r && ["_kunaki_lock_{$b}"]===$locked, [$r,$locked]);
+ update_option('mock_kunaki_mode','down'); $r=$rec($b,$kb); update_option('mock_kunaki_mode','ok'); delete_option('kunaki_wc_circuit_breaker');
+ t('record_id: nothing is recorded while Kunaki cannot be reached', 'not_confirmed'===$r, $r);
+ $r=[$rec($b,'12<b>'),$rec($b,''),$rec($b,'0')];
+ t('record_id: something that is not an ID is refused', ['invalid_kunaki_id','invalid_kunaki_id','invalid_kunaki_id']===$r, $r);
+ // The saved password can't be decrypted, as after a change of salts. Reading it is what sets the flag, so the flag starts
+ // off here: the first click must not ask Kunaki either. The stored value is put back as it was.
+ $asked=function(){ global $wpdb; $log=maybe_unserialize($wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name='mock_kunaki_log'")); return count(array_filter((array)$log,fn($q)=>0===strpos($q,'<OrderStatus>'))); };
+ $pw=$wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name='kunaki_wc_password'");
+ $wpdb->update($wpdb->options,['option_value'=>base64_encode(random_bytes(48))],['option_name'=>'kunaki_wc_password']); wp_cache_flush(); delete_option('kunaki_wc_decrypt_failed');
+ $n=$asked(); $r=$rec($b,$kb); $flag=get_option('kunaki_wc_decrypt_failed'); $n2=$asked();
+ $wpdb->update($wpdb->options,['option_value'=>$pw],['option_name'=>'kunaki_wc_password']); wp_cache_flush(); $back=kunaki_wc_get_password();
+ t("record_id: Kunaki is not asked about an ID while the saved password can't be decrypted", 'kunaki_credentials_invalid'===$r && 'yes'===$flag && $n===$n2 && 'S3cret-Stage-Pw!'===$back && 'yes'!==get_option('kunaki_wc_decrypt_failed'), [$r,$flag,$n,$n2,$back,get_option('kunaki_wc_decrypt_failed')]);
+ t('record_id: none of those changed the order or sent it', $was===$meta($b) && []===$rows($b) && 'exhausted'===$state($b) && $listed($b) && $before===$sent(), [$why($b),array_diff_assoc(array_map('serialize',$meta($b)),array_map('serialize',$was))]);
+ update_option('mock_kunaki_unknown_ids',[$kb]); for($i=0;$i<8;$i++) $rec($b,$kb); delete_option('mock_kunaki_unknown_ids'); $cb=(new Kunaki_Circuit_Breaker())->get_state();
+ t('record_id: eight wrong IDs in a row leave the circuit closed', 'closed'===$cb['state'], $cb);
+
+ // 3. Stopped after Kunaki confirmed the ID and before the order was saved: only the backup "sent" record is there.
+ $wpdb->insert($wpdb->options,['option_name'=>"_kunaki_submitted_{$b}",'option_value'=>$kb,'autoload'=>'no']); $uncache(); $r=(new Kunaki_Order_Fulfillment())->prepare_for_retry($b);
+ t('record_id: an order left with only its backup "sent" record is marked sent by a Retry, not sent again', true===$r && $is_sent($b,$kb) && $before===$sent(), [$r,$why($b)]);
+
+ // 4. The write that marks the order sent is lost, the way a database error loses it: nothing throws.
+ // $GLOBALS['rl'] names the order meta key whose writes are lost. Empty, none are.
+ $g=$held(); $before=$sent(); $kg=$kid(); $GLOBALS['rl']='_kunaki_submitted';
+ add_filter('query',function($q){ $k=$GLOBALS['rl']??''; return ''!==$k&&preg_match('/^\s*(INSERT|UPDATE)/i',$q)&&(false!==strpos($q,'postmeta')||false!==strpos($q,'wc_orders_meta'))&&false!==strpos($q,"'{$k}'")?'':$q; });
+ $r=$rec($g,$kg); $kept=$rows($g); $GLOBALS['rl']='';
+ t('record_id: when the save is lost, the answer says so and the ID stays in the backup "sent" record', 'save_failed'===$r && ["_kunaki_submitted_{$g}"]===$kept && 'yes'!==$fresh($g)->get_meta('_kunaki_submitted'), [$r,$kept,$why($g)]);
+ $r=$rec($g,$kg);
+ t('record_id: a second click with the same ID then records it', true===$r && $is_sent($g,$kg) && $before===$sent(), [$r,$why($g)]);
+
+ // 4b. The write of the Kunaki order ID is the one that is lost. Marked sent without it, the order would leave the Failures
+ // page and lose its Kunaki box, with the ID in a record that nothing reads. So the ID is saved first: the order stays held.
+ $h=$held(); $before=$sent(); $kh=$kid(); $GLOBALS['rl']='_kunaki_order_id';
+ $r=$rec($h,$kh); $kept=$rows($h); $GLOBALS['rl']=''; $o=$fresh($h);
+ ob_start(); (new Kunaki_Order_Fulfillment())->display_kunaki_order_info($o); $box=ob_get_clean();
+ t('record_id: when the write of the ID itself is lost, the order is not marked sent: it stays held and listed, with the field on its page and the ID in the backup "sent" record', 'save_failed'===$r && ["_kunaki_submitted_{$h}"]===$kept && 'yes'!==$o->get_meta('_kunaki_submitted') && 'exhausted'===$state($h) && $listed($h) && false!==strpos($box,'kunaki-record-id'), [$r,$kept,$why($h),trim(preg_replace('/\s+/',' ',strip_tags($box)))]);
+ $r=$rec($h,$kh);
+ t('record_id: a second click then records that ID', true===$r && $is_sent($h,$kh) && $before===$sent(), [$r,$why($h)]);
+
+ // 4c. IDs the query for other orders does not see by itself: one that is only in another order's backup "sent" record
+ // (Kunaki accepted that order, and it could not be saved), and one on an order in the trash, which can be restored.
+ $km=$kid(); $om=mk($ids['disc']); $wpdb->insert($wpdb->options,['option_name'=>"_kunaki_submitted_{$om}",'option_value'=>$km,'autoload'=>'no']);
+ $kt=$kid(); $ot=mk($ids['disc']); $o=wc_get_order($ot); $o->update_meta_data('_kunaki_order_id',$kt); $o->update_meta_data('_kunaki_submitted','yes'); $o->save(); $o->delete(false);
+ // The code and the message of the reason nothing was recorded.
+ $says=function($id,$k) use($uncache){ $uncache(); $r=(new Kunaki_Order_Fulfillment())->record_kunaki_order_id($id,$k); return is_wp_error($r)?$r->get_error_code().': '.$r->get_error_message():'recorded'; };
+ $h1=$held(); $h2=$held();
+ $r=$says($h1,$km);
+ t('record_id: an ID that is only in another order\'s backup "sent" record is refused, and the answer names that order', 0===strpos($r,'id_in_use: ') && false!==strpos($r,"order #{$om},") && 'exhausted'===$state($h1) && []===$rows($h1), [$r,$why($h1)]);
+ $r=$says($h2,$kt);
+ t('record_id: the ID of an order in the trash is refused, and the answer names that order', 'trash'===$fresh($ot)->get_status() && 0===strpos($r,'id_in_use: ') && false!==strpos($r,"order #{$ot},") && 'exhausted'===$state($h2) && []===$rows($h2), [$fresh($ot)->get_status(),$r,$why($h2)]);
+
+ // 5. Recorded while On hold. Moved back to Processing unrecorded, a held order is sent again.
+ $i=$held(); $fresh($i)->update_status('on-hold'); $before=$sent(); $ki=$kid(); $r=$rec($i,$ki); $fresh($i)->update_status('processing'); $queue();
+ t('record_id: an ID recorded while the order is On hold keeps the move back to Processing from sending it', true===$r && $is_sent($i,$ki) && $before===$sent(), [$r,$why($i)]);
+
+ // 6. A retrying order, due for its next attempt. The retry cron runs while Kunaki is being asked about the ID, and again after.
+ $j=mk($ids['disc'],0,'processing'); foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $q) ActionScheduler::store()->cancel_action($q);
+ $o=$fresh($j); $o->update_meta_data('_kunaki_fulfillment_error','cURL error 28: Operation timed out'); $o->update_meta_data('_kunaki_fulfillment_attempts',1); $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c',time()-7200)); $o->save();
+ $before=$sent(); $kj=$kid(); $ran=0; $GLOBALS['rd']=function() use(&$ran,$cron){ $ran++; $cron(); };
+ add_filter('pre_http_request',function($r,$a,$u){ if(!empty($GLOBALS['rd'])&&false!==strpos($u,'kunaki.com')&&0===strpos((string)($a['body']??''),'<OrderStatus>')){ $f=$GLOBALS['rd']; $GLOBALS['rd']=null; $f(); } return $r; },5,3);
+ $r=$rec($j,$kj); $cron();
+ t('record_id: the retry cron, run while Kunaki is asked about the ID and again after, does not send a retrying order', 1===$ran && true===$r && $is_sent($j,$kj) && $before===$sent(), [$ran,$r,$why($j)]);
+
+ // 7. A queued submission killed after Kunaki accepted the order (SIGKILL, like a worker the host stops). The retry cron
+ // holds it. The admin finds it in their Kunaki account and records its ID: one Kunaki order, for good.
+ $k=mk($ids['disc'],0,'processing'); $before=$sent(); $q=as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','args'=>['order_id'=>$k],'per_page'=>-1],'ids');
+ $f="add_filter('pre_http_request',function(\$r,\$a,\$u){ if(false!==\$r&&false!==strpos(\$u,'kunaki.com')&&false!==strpos((string)(\$a['body']??''),'<Order>')) posix_kill(getmypid(),9); return \$r; },PHP_INT_MAX,3);";
+ $out=trim((string)shell_exec('wp --path=/var/www/html eval '.escapeshellarg($f.'ActionScheduler::runner()->process_action('.(int)reset($q).',"stage"); echo "not killed";').' 2>&1'));
+ // The killed process's lock, standing in for its 5-minute expiry.
+ $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_lock_{$k}"]); $cron();
+ $interrupted='exhausted'===$state($k) && false!==strpos(Kunaki_Order_Fulfillment::get_failure_message($fresh($k)),'Enter its Kunaki order ID on the order page instead');
+ $kk=$kid(); $r=$rec($k,$kk); $bounce($k); $cron();
+ t("record_id: an order whose send was killed after Kunaki accepted it is held with the new advice, recorded, and never sent again", false===strpos($out,'not killed') && $interrupted && true===$r && $is_sent($k,$kk) && 1===$sent()-$before, [$out,$interrupted,$r,$why($k)]);
+
+ // 8. The ID was saved on the order and the "sent" flag lost: the order's own ID is not "another order's".
+ $x=$held(); $kx=$kid(); $o=$fresh($x); $o->update_meta_data('_kunaki_order_id',$kx); $o->save(); $before=$sent(); $r=$rec($x,$kx);
+ t('record_id: an order that already carries the ID without being marked sent can record it', true===$r && $is_sent($x,$kx) && $before===$sent(), [$r,$why($x)]);
+
+ // 9. A wrong ID was recorded and that order shipped: the customer has its tracking code, and the order is completed. The ID
+ // is then changed with the command the README gives, read from the README so that the documented steps are the tested ones.
+ $w=$held(); $kw=$kid(); $kr=$kid(); $before=$sent(); $r=$rec($w,$kw);
+ $GLOBALS['mails']=[]; update_option('mock_kunaki_status','SHIPPED'); update_option('mock_kunaki_tracking',['type'=>'UPS','id'=>'1ZWRONG0000000001']); $uncache(); (new Kunaki_Order_Status_Sync())->sync_all_pending_orders();
+ $all=implode("\n",array_map(fn($m)=>(string)$m['message'],$GLOBALS['mails'])); $shipped_wrong=true===$r && false!==strpos($all,'Tracking: 1ZWRONG0000000001') && 'completed'===$fresh($w)->get_status();
+ $cmd=preg_match('/^\s*wp eval \'(\$order = wc_get_order\( 123 \);.+)\'\s*$/m',(string)file_get_contents('/src/README.md'),$m)?$m[1]:'';
+ // In a function of its own: the command's variables are not this scenario's.
+ if(''!==$cmd){ (function($php){ eval($php); })(str_replace(['wc_get_order( 123 )','"567129"'],["wc_get_order( {$w} )",'"'.$kr.'"'],$cmd)); }
+ $o=$fresh($w); $changed=''!==$cmd && $kr===(string)$o->get_meta('_kunaki_order_id') && 'yes'===$o->get_meta('_kunaki_submitted') && ''===(string)$o->get_meta('_kunaki_order_status') && ''===(string)$o->get_meta('_kunaki_tracking_id');
+ // Back to Processing, so status sync looks at it again. It is marked sent, so the move sends nothing.
+ $fresh($w)->update_status('processing'); $queue();
+ $GLOBALS['mails']=[]; update_option('mock_kunaki_tracking',['type'=>'UPS','id'=>'1ZRIGHT0000000002']); $uncache(); (new Kunaki_Order_Status_Sync())->sync_all_pending_orders();
+ update_option('mock_kunaki_status','PROCESSING'); delete_option('mock_kunaki_tracking');
+ $all=implode("\n",array_map(fn($m)=>(string)$m['message'],$GLOBALS['mails'])); $o=$fresh($w);
+ t("record_id: a wrong ID changed with the README's command sends nothing, and the next sync emails the right order's tracking code", $shipped_wrong && $changed && $before===$sent() && false!==strpos($all,'Tracking: 1ZRIGHT0000000002') && false===strpos($all,'1ZWRONG') && 'completed'===$o->get_status() && $kr===(string)$o->get_meta('_kunaki_order_id') && '1ZRIGHT0000000002'===(string)$o->get_meta('_kunaki_tracking_id'), [$shipped_wrong,$changed,$cmd,$why($w),$o->get_meta('_kunaki_tracking_id'),array_map(fn($m)=>$m['subject'],$GLOBALS['mails'])]);
+
+ foreach([$a,$b,$g,$h,$h1,$h2,$om,$i,$j,$k,$x,$w] as $y) $fresh($y)->update_status('cancelled');
+ // Nothing of 4c is left for a later scenario: not the made-up backup record, and not the order in the trash.
+ $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_submitted_{$om}"]); $fresh($ot)->delete(true);
+ wp_set_current_user(0);
+ if(false===$alerts_were) delete_option('kunaki_wc_alerts_enabled'); else update_option('kunaki_wc_alerts_enabled',$alerts_were);
+ if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
+ break;
+case 'record_held':
+ // One held order for the order-screen checks (record_screen() in run.py), which read it from stage_record_order.
+ $alerts_were=get_option('kunaki_wc_alerts_enabled'); update_option('kunaki_wc_alerts_enabled','no');
+ delete_option('kunaki_wc_circuit_breaker'); delete_option('mock_kunaki_unknown_ids'); update_option('mock_kunaki_status','PROCESSING'); update_option('mock_kunaki_mode','no_id');
+ $id=mk($ids['disc'],0,'processing'); wp_cache_delete('mock_kunaki_log','options'); wp_cache_delete('notoptions','options'); run_queue(); update_option('mock_kunaki_mode','ok');
+ update_option('stage_record_order',['id'=>$id,'url'=>wc_get_order($id)->get_edit_order_url()]);
+ if(false===$alerts_were) delete_option('kunaki_wc_alerts_enabled'); else update_option('kunaki_wc_alerts_enabled',$alerts_were);
+ break;
 case 'save_lost':
  // A database write that fails returns false from $wpdb, and WooCommerce's save() and save_meta_data() carry on as if it
  // had worked: nothing throws. A `query` filter returning '' stands in for that error, for the order meta key named in

@@ -41,6 +41,27 @@
 	font-weight: 600;
 }
 
+.kunaki-record {
+	margin-top: 12px;
+	padding-top: 8px;
+	border-top: 1px solid #e2e4e7;
+}
+
+/* A gap, not margins: WooCommerce's order screen resets the margins of buttons. */
+.kunaki-order-info .kunaki-record-fields {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 6px;
+	margin-top: 8px;
+}
+
+.kunaki-record-result {
+	display: block;
+	margin-top: 6px;
+	font-weight: 600;
+}
+
 .kunaki-dashboard-summary {
 	margin: 0;
 	list-style: none;
