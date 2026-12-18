@@ -6,6 +6,7 @@ class Kunaki_Retry_Queue {
 	public function init() {
 		add_action( 'admin_menu', array( $this, 'add_admin_page' ) );
 		add_action( 'wp_ajax_kunaki_retry_order', array( $this, 'ajax_retry_order' ) );
+		add_action( 'wp_ajax_kunaki_record_order_id', array( $this, 'ajax_record_order_id' ) );
 	}
 
 	public function add_admin_page() {
@@ -155,6 +156,46 @@ class Kunaki_Retry_Queue {
 				__( 'Order #%d submitted to Kunaki successfully.', 'kunaki-woocommerce' ),
 				$order_id
 			),
+		) );
+	}
+
+	/**
+	 * Record the Kunaki order ID an admin entered for an order Kunaki already has.
+	 */
+	public function ajax_record_order_id() {
+		check_ajax_referer( 'kunaki_record_order_id', 'nonce' );
+
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied.', 'kunaki-woocommerce' ) ) );
+		}
+
+		$order_id = absint( $_POST['order_id'] ?? 0 );
+		if ( ! $order_id ) {
+			wp_send_json_error( array( 'message' => __( 'Invalid order ID.', 'kunaki-woocommerce' ) ) );
+		}
+
+		// Not cleaned up: record_kunaki_order_id() takes letters, digits and
+		// hyphens and refuses anything else. Stripped of markup first, "12<b>"
+		// would be recorded as 12.
+		$kunaki_order_id = isset( $_POST['kunaki_order_id'] ) && is_string( $_POST['kunaki_order_id'] )
+			? wp_unslash( $_POST['kunaki_order_id'] )
+			: '';
+
+		$fulfillment = new Kunaki_Order_Fulfillment();
+		$result      = $fulfillment->record_kunaki_order_id( $order_id, $kunaki_order_id );
+
+		if ( is_wp_error( $result ) ) {
+			wp_send_json_error( array( 'message' => $result->get_error_message() ) );
+		}
+
+		// Status sync only asks Kunaki about processing orders.
+		$order      = wc_get_order( $order_id );
+		$is_tracked = $order && 'processing' === $order->get_status();
+
+		wp_send_json_success( array(
+			'message' => $is_tracked
+				? __( "Recorded. Kunaki's status and tracking for this order are now checked automatically.", 'kunaki-woocommerce' )
+				: __( "Recorded, and this order won't be sent to Kunaki again. Its tracking is only checked while the order is Processing.", 'kunaki-woocommerce' ),
 		) );
 	}
 }

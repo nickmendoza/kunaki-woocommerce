@@ -176,6 +176,30 @@ class WooCommerceBootstrapTest extends KunakiTestCase {
 		$instance->enqueue_admin_assets( '' );
 	}
 
+	public function test_retry_script_gets_a_nonce_of_its_own_for_each_action() {
+		$instance = $this->create_instance();
+
+		$screen     = new \stdClass();
+		$screen->id = 'shop_order';
+		Functions\when( 'get_current_screen' )->justReturn( $screen );
+		Functions\when( 'wc_get_page_screen_id' )->justReturn( '__none__' );
+		Functions\when( 'wp_create_nonce' )->alias( function ( $action ) {
+			return 'nonce-for-' . $action;
+		} );
+		Functions\when( 'wp_enqueue_style' )->justReturn();
+		Functions\when( 'wp_enqueue_script' )->justReturn();
+
+		$sent = null;
+		Functions\expect( 'wp_localize_script' )->once()->andReturnUsing( function ( $handle, $name, $data ) use ( &$sent ) {
+			$sent = $data;
+		} );
+
+		$instance->enqueue_admin_assets( '' );
+
+		$this->assertSame( 'nonce-for-kunaki_retry_order', $sent['nonce'] );
+		$this->assertSame( 'nonce-for-kunaki_record_order_id', $sent['recordNonce'] );
+	}
+
 	public function test_enqueue_assets_hpos_screen() {
 		$instance = $this->create_instance();
 

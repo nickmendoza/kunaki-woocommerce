@@ -27,11 +27,17 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 			? '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText></Response>'
 			: '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>KUN' . count( $log ) . '</OrderId></Response>';
 	} else {
+		// A status request. The answer names the order asked about, as Kunaki's does.
+		// mock_kunaki_unknown_ids: order IDs Kunaki has no order for. It answers
+		// those with its error 21.
+		$asked = preg_match( '~<OrderId>(.*?)</OrderId>~s', $body, $m ) ? $m[1] : '';
 		// mock_kunaki_tracking: array( 'type' => ..., 'id' => ... ) to report other
 		// tracking details. Escaped for XML, so the plugin reads them back as given.
 		$tracking = get_option( 'mock_kunaki_tracking' );
 		$tracking = is_array( $tracking ) ? $tracking : array();
-		$r = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderStatus>' . get_option( 'mock_kunaki_status', 'PROCESSING' ) . '</OrderStatus><TrackingType>' . htmlspecialchars( (string) ( $tracking['type'] ?? 'USPS' ), ENT_XML1 ) . '</TrackingType><TrackingId>' . htmlspecialchars( (string) ( $tracking['id'] ?? '9400' ), ENT_XML1 ) . '</TrackingId></Response>';
+		$r = in_array( html_entity_decode( $asked, ENT_QUOTES | ENT_XML1 ), (array) get_option( 'mock_kunaki_unknown_ids', array() ), true )
+			? '<Response><ErrorCode>21</ErrorCode><ErrorText>Order Id is not valid</ErrorText></Response>'
+			: '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>' . $asked . '</OrderId><OrderStatus>' . get_option( 'mock_kunaki_status', 'PROCESSING' ) . '</OrderStatus><TrackingType>' . htmlspecialchars( (string) ( $tracking['type'] ?? 'USPS' ), ENT_XML1 ) . '</TrackingType><TrackingId>' . htmlspecialchars( (string) ( $tracking['id'] ?? '9400' ), ENT_XML1 ) . '</TrackingId></Response>';
 	}
 	return array( 'headers' => array(), 'body' => $r, 'response' => array( 'code' => 200, 'message' => 'OK' ), 'cookies' => array(), 'filename' => null );
 }, 10, 3 );

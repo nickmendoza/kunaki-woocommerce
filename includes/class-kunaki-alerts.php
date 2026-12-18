@@ -549,7 +549,7 @@ class Kunaki_Alerts {
 				$title  = sprintf( /* translators: %s: order number */ __( 'Check Kunaki for order #%s', 'kunaki-woocommerce' ), $number );
 				$body   = sprintf(
 					/* translators: 1: order number, 2: order URL */
-					__( "Order #%1\$s was sent to Kunaki, but no Kunaki order ID was recorded for it: the send stopped before Kunaki's answer was recorded, or Kunaki answered without one. It is not known whether Kunaki received it, so it won't be sent again automatically.\n\nCheck your Kunaki account for this order.\n- If Kunaki has it, don't retry: it would be made and billed twice. Complete the order by hand. Its tracking won't sync.\n- If Kunaki doesn't have it, retry from the order page.\n\nOrder: %2\$s", 'kunaki-woocommerce' ),
+					__( "Order #%1\$s was sent to Kunaki, but no Kunaki order ID was recorded for it: the send stopped before Kunaki's answer was recorded, or Kunaki answered without one. It is not known whether Kunaki received it, so it won't be sent again automatically.\n\nCheck your Kunaki account for this order.\n- If Kunaki has it, don't retry: it would be made and billed twice. Enter its Kunaki order ID on the order page instead, and its tracking will sync.\n- If Kunaki doesn't have it, retry from the order page.\n\nOrder: %2\$s", 'kunaki-woocommerce' ),
 					$number,
 					$url
 				);

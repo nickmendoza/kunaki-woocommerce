@@ -454,7 +454,9 @@ class AlertsTest extends KunakiTestCase {
 		// One reason covers both ways the outcome is unknown, so the alert names both.
 		$this->assertStringContainsString( "no Kunaki order ID was recorded for it: the send stopped before Kunaki's answer was recorded, or Kunaki answered without one.", $body );
 		$this->assertStringContainsString( "It is not known whether Kunaki received it, so it won't be sent again automatically.", $body );
-		$this->assertStringContainsString( "If Kunaki has it, don't retry: it would be made and billed twice.", $body );
+		$this->assertStringContainsString( "If Kunaki has it, don't retry: it would be made and billed twice. Enter its Kunaki order ID on the order page instead, and its tracking will sync.", $body );
+		// Completed by hand, it stays unsent here: no tracking, and a later status change sends it.
+		$this->assertStringNotContainsString( 'by hand', $body );
 		$this->assertStringContainsString( "If Kunaki doesn't have it, retry from the order page.", $body );
 		$this->assertStringContainsString( 'https://example.test/edit/42', $body );
 		// Not the permanent failure's advice, which would have the owner send it again.

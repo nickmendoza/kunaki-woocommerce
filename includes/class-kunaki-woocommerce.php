@@ -128,8 +128,9 @@ class Kunaki_WooCommerce {
 				true
 			);
 			wp_localize_script( 'kunaki-retry', 'kunakiRetry', array(
-				'nonce' => wp_create_nonce( 'kunaki_retry_order' ),
-				'i18n'  => array(
+				'nonce'       => wp_create_nonce( 'kunaki_retry_order' ),
+				'recordNonce' => wp_create_nonce( 'kunaki_record_order_id' ),
+				'i18n'        => array(
 					'submitted'     => __( 'Submitted', 'kunaki-woocommerce' ),
 					'requestFailed' => __( 'Request failed.', 'kunaki-woocommerce' ),
 				),

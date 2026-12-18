@@ -169,6 +169,31 @@ def rest_api():
     ro=wp('eval','global $wpdb; $ck="ck_".wc_rand_hash(); $cs="cs_".wc_rand_hash(); $wpdb->insert($wpdb->prefix."woocommerce_api_keys",["user_id"=>1,"description"=>"e2e admin read-only","permissions"=>"read","consumer_key"=>wc_api_hash($ck),"consumer_secret"=>$cs,"truncated_key"=>substr($ck,-7)]); echo "$ck:$cs";')
     c,body=get('/wc-admin/options?options=kunaki_wc_password',k=ro); t('an administrator\'s read-only key is not given the password by /wc-admin/options',c in (200,403) and PW not in body,(c,body[:200]))
     wp('eval','update_option("kunaki_wc_alert_slack_webhook","");'); t('the Slack webhook URL is blank again after the REST checks',wp('option','get','kunaki_wc_alert_slack_webhook')=='')
+def record_screen():
+    # The order's own edit screen, in the storage mode the checks are in: the classic one or the HPOS one.
+    print('--- record a Kunaki order ID on the order screen')
+    scen('record_held'); st=json.loads(wp('option','get','stage_record_order','--format=json') or 'null'); oid=st['id']; U=st['url']; aj=B+'/wp-admin/admin-ajax.php'
+    kid=('8' if 'wc-orders' in U else '7')+'99001'
+    state=lambda: wp('eval',f'$o=wc_get_order({oid}); echo $o->get_meta("_kunaki_submitted")."|".$o->get_meta("_kunaki_order_id")."|".$o->get_meta("_kunaki_fulfillment_exhausted");')
+    def login(u,p):
+        b=browser(); b.open(B+'/wp-login.php').read(); b.open(urllib.request.Request(B+'/wp-login.php',data=urllib.parse.urlencode({'log':u,'pwd':p,'wp-submit':'Log In','testcookie':'1'}).encode()),timeout=60).read(); return b
+    def post(b,d):
+        try: return b.open(urllib.request.Request(aj,data=urllib.parse.urlencode(d).encode()),timeout=60).read().decode()
+        except urllib.error.HTTPError as e: return f'HTTP {e.code} '+e.read().decode()[:120]
+    b=login('admin','stagepass'); h=b.open(U,timeout=60).read().decode()
+    f=re.search(r'<input[^>]*class="kunaki-record-id"[^>]*>',h)
+    t('record_id: the order screen has the Kunaki order ID field and its button',bool(f) and 'class="button kunaki-record-button"' in h and 'Does Kunaki already have this order?' in h,U)
+    t('record_id: the field has no name, so it is never posted with the order form',bool(f) and 'name=' not in f.group(0),f and f.group(0))
+    m=re.search(r'"recordNonce":"([^"]+)"',h); non=m.group(1) if m else ''
+    t('record_id: the screen carries a nonce for the action',bool(non),h[:200])
+    d={'action':'kunaki_record_order_id','order_id':oid,'kunaki_order_id':kid,'nonce':non}
+    r=post(browser(),d); t('record_id: a request from nobody logged in is refused, and changes nothing','"success":true' not in r and state()=='||yes',(r,state()))
+    wp('eval','if(!username_exists("stagesub")) wp_insert_user(["user_login"=>"stagesub","user_pass"=>"subpass","user_email"=>"sub@example.test","role"=>"subscriber"]);')
+    r=post(login('stagesub','subpass'),d); t("record_id: a subscriber's request is refused, and changes nothing",'"success":true' not in r and state()=='||yes',(r,state()))
+    r=post(b,{**d,'nonce':'0000000000'}); t('record_id: a wrong nonce is refused, and changes nothing','"success":true' not in r and state()=='||yes',(r,state()))
+    r=post(b,{**d,'kunaki_order_id':'12<b>'}); t('record_id: markup after a number is refused, not cleaned up and recorded','"success":false' in r and 'letters, digits and hyphens' in r and state()=='||yes',(r,state()))
+    r=post(b,{**d,'kunaki_order_id':f' {kid} '}); t('record_id: the ID is recorded from the order screen','"success":true' in r and 'checked automatically' in r and state()==f'yes|{kid}|',(r,state()))
+    h=b.open(U,timeout=60).read().decode(); t('record_id: the reloaded order shows the Kunaki order ID, and the field and Retry are gone',f'</strong> {kid}</p>' in h and 'kunaki-record-id' not in h and 'kunaki-retry-button' not in h,re.findall(r'<div class="kunaki-order-info">.*?</div>',h,re.S)[:1])
 def page(p):
     # A page as the admin that admin() logged in: its status and its HTML. An error page is handed back, not raised.
     try: r=urllib.request.urlopen(B+p,timeout=60); return r.status,r.read().decode()
@@ -323,6 +348,7 @@ for mode in ['disable','enable']:
     print('--- an order cancelled while the retry cron has it in its batch'); scen('cancelled_mid_batch')
     print('--- a Retry killed while it waits for Kunaki'); scen('retry_killed')
     print('--- an automatic send killed while it waits for Kunaki'); scen('send_killed')
+    print('--- the Kunaki order ID of an order Kunaki already has'); scen('record_id'); record_screen()
     print('--- a save that fails without throwing'); scen('save_lost')
     update_screen(100 if mode=='disable' else 200)
 admin(); rest_api(); stampede()
