@@ -1369,6 +1369,20 @@ class Kunaki_Order_Fulfillment {
 			return new \WP_Error( 'save_failed', __( 'Failed to reset retry budget.', 'kunaki-woocommerce' ) );
 		}
 
+		// Every send writes the order's durable submitted marker before it saves
+		// the order, and deletes it once the order is saved as sent. A delete
+		// that was lost leaves the declined order's ID there, and the send below
+		// would mark the order sent from it instead of sending a new order.
+		// Only a marker that holds the declined ID goes: one with another ID is
+		// Kunaki's answer to a later send, and is what stops it being sent twice.
+		if ( '' !== $declined_order_id ) {
+			global $wpdb;
+			$wpdb->delete( $wpdb->options, array(
+				'option_name'  => '_kunaki_submitted_' . $order_id,
+				'option_value' => $declined_order_id,
+			) );
+		}
+
 		if ( '' !== $declined_order_id ) {
 			try {
 				$order->add_order_note(

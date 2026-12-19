@@ -1081,6 +1081,18 @@ case 'save_lost':
  t('save lost: an accepted order whose ID write is lost once is marked sent with its ID in the same request', $hit && 'yes'===$o->get_meta('_kunaki_submitted') && ''!==$o->get_meta('_kunaki_order_id') && !$row("_kunaki_submitted_$i") && !$row("_kunaki_sending_$i") && 1===$sent()-$before, $why($i));
  global $wpdb; t('save lost: no send record is left behind', 0===(int)$wpdb->get_var("SELECT COUNT(*) FROM {$wpdb->options} WHERE option_name LIKE '\\_kunaki\\_sending\\_%'"));
  foreach([$a,$b,$c,$d,$e,$f,$g,$h,$i] as $x) $fresh($x)->update_status('cancelled');
+ // 10. Kunaki accepts the order, and the delete of its backup sent record is lost once the order is saved as sent. Kunaki
+ // later declines it, and the admin resubmits it: a new Kunaki order must be sent, not the order marked sent again from
+ // the declined ID left in the record. After the others are cancelled, so status sync only meets this order.
+ $GLOBALS['sl_drop']=false;
+ add_filter('query',function($q){ return $GLOBALS['sl_drop']&&preg_match('/^\s*DELETE/i',$q)&&false!==strpos($q,'options')&&false!==strpos($q,"'_kunaki_submitted_") ? '' : $q; });
+ $before=$sent(); $GLOBALS['sl_drop']=true; $j=$send(['key'=>"'_kunaki_no_such_key'"]); $GLOBALS['sl_drop']=false; $o=$fresh($j); $old=(string)$o->get_meta('_kunaki_order_id');
+ t('save lost: a sent order whose backup sent record was not deleted still has it, with its Kunaki ID', 'yes'===$o->get_meta('_kunaki_submitted') && ''!==$old && $old===$row("_kunaki_submitted_$j") && 1===$sent()-$before, $why($j));
+ update_option('mock_kunaki_status','DECLINED'); (new Kunaki_Order_Status_Sync())->sync_all_pending_orders(); update_option('mock_kunaki_status','PROCESSING');
+ $o=$fresh($j); $declined='on-hold'===$o->get_status() && 'DECLINED'===$o->get_meta('_kunaki_order_status');
+ $o->update_status('processing'); $run_job($j); $uncache(); $r=(new Kunaki_Order_Fulfillment())->prepare_for_retry($j); $o=$fresh($j);
+ t('save lost: resubmitting it once Kunaki declines it sends a new Kunaki order, under a new ID', $declined && true===$r && 2===$sent()-$before && 'yes'===$o->get_meta('_kunaki_submitted') && ''!==(string)$o->get_meta('_kunaki_order_id') && $old!==(string)$o->get_meta('_kunaki_order_id') && !$row("_kunaki_submitted_$j"), [$declined,$r,$old,$why($j)]);
+ $fresh($j)->update_status('cancelled');
  foreach($was as $opt=>$v){ if(false===$v) delete_option($opt); else update_option($opt,$v); }
  if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
  break;

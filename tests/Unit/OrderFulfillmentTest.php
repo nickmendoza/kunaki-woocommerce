@@ -2350,6 +2350,87 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows );
 	}
 
+	/**
+	 * The backup record's first insert fails, and so does the ID's save. The
+	 * insert is tried again, and once it is written the order is left to it:
+	 * the send record stays for the next retry cron run, and the lock goes.
+	 */
+	public function test_a_backup_record_written_on_its_second_try_keeps_the_send_record_and_releases_the_lock() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$db->refuse_once[]  = '_kunaki_submitted_100';
+		$this->writes_lost( '_kunaki_order_id' );
+		$logs   = new \ArrayObject();
+		$logger = Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing();
+		$logger->shouldReceive( 'log' )->andReturnUsing( function ( $level, $message ) use ( $logs ) {
+			$logs[] = (string) json_decode( $message, true )['message'];
+		} );
+		Functions\when( 'wc_get_logger' )->justReturn( $logger );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertArrayNotHasKey( '_kunaki_submitted', $meta );
+		$this->assertSame( 'KUN777', $db->rows['_kunaki_submitted_100'] );
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows, 'The backup record holds the ID, so the lock is not kept.' );
+		$critical = array_filter( (array) $logs, function ( $message ) {
+			return 0 === strpos( $message, 'CRITICAL' );
+		} );
+		$catastrophic = array_filter( (array) $logs, function ( $message ) {
+			return 0 === strpos( $message, 'CATASTROPHIC' );
+		} );
+		$this->assertCount( 1, $critical );
+		$this->assertSame( array(), $catastrophic );
+	}
+
+	/**
+	 * Every send writes the backup "sent" record before the order is saved,
+	 * and deletes it once the order is saved as sent. When that delete was
+	 * lost, the record still holds the ID Kunaki later declined. Resubmitting
+	 * must send a new Kunaki order, not mark the order sent again under the
+	 * declined ID.
+	 */
+	public function test_resubmitting_a_declined_order_sends_a_new_order_past_a_backup_record_of_the_declined_id() {
+		$meta               = new \ArrayObject( array(
+			'_kunaki_submitted'    => 'yes',
+			'_kunaki_order_id'     => 'KUNOLD',
+			'_kunaki_order_status' => 'DECLINED',
+		) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_submitted_100' => 'KUNOLD' ) );
+		$this->saves_land();
+
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+
+		$this->assertSame( array( 'request' ), array_values( array_filter( $db->log, function ( $event ) {
+			return 'request' === $event;
+		} ) ) );
+		$this->assertSame( 'KUN777', $meta['_kunaki_order_id'] );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertArrayNotHasKey( '_kunaki_order_status', $meta );
+		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows );
+	}
+
+	/**
+	 * A backup record with another ID than the declined one is Kunaki's answer
+	 * to a later send whose save was lost. Resubmitting marks the order sent
+	 * from it, and sends nothing.
+	 */
+	public function test_resubmitting_a_declined_order_keeps_a_backup_record_of_another_kunaki_order() {
+		$meta               = new \ArrayObject( array(
+			'_kunaki_submitted'    => 'yes',
+			'_kunaki_order_id'     => 'KUNOLD',
+			'_kunaki_order_status' => 'DECLINED',
+		) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_submitted_100' => 'KUNNEW' ) );
+		$this->saves_land();
+
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+
+		$this->assertNotContains( 'request', $db->log );
+		$this->assertSame( 'KUNNEW', $meta['_kunaki_order_id'] );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+	}
+
 	public function test_a_sent_order_that_nothing_could_record_keeps_its_lock_and_send_record() {
 		$meta               = new \ArrayObject();
 		list( $order, $db ) = $this->ready_to_send( $meta );
@@ -5006,6 +5087,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	 * @param array $rows Rows to start with: option name => value.
 	 * @return object `rows`; `log` ('insert:name', 'delete:name', plus 'request'
 	 *                from ready_to_send()); `refuse` (names whose insert fails);
+	 *                `refuse_once` (names whose first insert fails);
 	 *                `on_insert` (called with each name inserted); `sending_at_request`.
 	 */
 	private function mock_wpdb_send_rows( array $rows = array() ) {
@@ -5013,6 +5095,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$db->rows               = $rows;
 		$db->log                = array();
 		$db->refuse             = array();
+		$db->refuse_once        = array();
 		$db->on_insert          = null;
 		$db->sending_at_request = null;
 		$db->marker_searches    = array();
@@ -5056,6 +5139,11 @@ class OrderFulfillmentTest extends KunakiTestCase {
 				if ( isset( $db->rows[ $name ] ) || in_array( $name, $db->refuse, true ) ) {
 					return 0;
 				}
+				$once = array_search( $name, $db->refuse_once, true );
+				if ( false !== $once ) {
+					unset( $db->refuse_once[ $once ] );
+					return 0;
+				}
 				$db->rows[ $name ] = $value;
 				$db->log[]         = 'insert:' . $name;
 				if ( $db->on_insert ) {
@@ -5074,6 +5162,10 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$wpdb->shouldReceive( 'delete' )->andReturnUsing( function ( $table, $where ) use ( $db ) {
 			$name = $where['option_name'];
 			if ( ! isset( $db->rows[ $name ] ) ) {
+				return 0;
+			}
+			// A delete that names the value too only deletes a row that has it.
+			if ( isset( $where['option_value'] ) && (string) $where['option_value'] !== (string) $db->rows[ $name ] ) {
 				return 0;
 			}
 			unset( $db->rows[ $name ] );
