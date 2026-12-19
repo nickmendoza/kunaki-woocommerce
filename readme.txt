@@ -82,7 +82,7 @@ The plugin splits the cart into separate shipping packages — one for Kunaki it
 
 = What if an order fails to submit? =
 
-Failed orders are automatically retried with linear backoff (attempts × 15 minutes). After the configured maximum attempts (default: 3), the order is flagged for manual review. You can also retry manually from the order edit page or the retry queue admin page. If an order failed or was held here but you find it in your Kunaki account, don't retry it: open the order, enter its Kunaki order ID in the Kunaki Fulfillment box and click Record ID. The plugin checks the ID with Kunaki, marks the order as sent, and tracking works as usual.
+Failed orders are automatically retried with linear backoff (attempts × 15 minutes). After the configured maximum attempts (default: 3), the order is flagged for manual review. A flagged order is only sent when you click Retry: moving it to another status and back to Processing doesn't send it, and adds an order note saying so. You can also retry manually from the order edit page or the retry queue admin page. If an order failed or was held here but you find it in your Kunaki account, don't retry it: open the order, enter its Kunaki order ID in the Kunaki Fulfillment box and click Record ID. The plugin checks the ID with Kunaki, marks the order as sent, and tracking works as usual.
 
 = What if Kunaki's API goes down? =
 
