@@ -35,11 +35,17 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	/** @var array[] The arguments of each order note added to that order. */
 	public $note_args = array();
 
+	/** @var bool Whether create_order_with_refunds()'s order has no Kunaki shipping line. */
+	public $no_kunaki_shipping_line = false;
+
 	/** Kunaki's answer to a status request for its order 567129. */
 	const STATUS_ANSWER = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>567129</OrderId><OrderStatus>PROCESSING</OrderStatus><TrackingType>NA</TrackingType><TrackingId>NA</TrackingId></Response>';
 
 	/** The statuses WooCommerce lists. The trash is not one of them. */
 	const ORDER_STATUSES = array( 'wc-processing' => 'Processing', 'wc-on-hold' => 'On hold', 'wc-completed' => 'Completed' );
+
+	/** The private note left on a held order that something other than Retry met. */
+	const HELD_NOTE = 'This order was not sent to Kunaki: it is held, waiting for you. Its Kunaki Fulfillment box says why. Retry it there to send it, or, if Kunaki already has it, enter its Kunaki order ID there.';
 
 	/** What a hold leaves on an order: it isn't known whether Kunaki has it. */
 	const HELD = array(
@@ -782,6 +788,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 		$order = $this->create_order_mock();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
+		// A send saves the Kunaki order ID on its own before it marks the order sent.
+		$order->shouldReceive( 'save_meta_data' )->zeroOrMoreTimes()->byDefault();
 		$order->shouldReceive( 'get_items' )->andReturn( $items );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
@@ -835,7 +844,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'get_shipping_postcode' )->andReturn( '90210' );
 	}
 
-	public function test_double_save_failure_writes_durable_marker_and_releases_lock() {
+	public function test_an_id_that_cannot_be_saved_keeps_the_durable_marker_and_send_record_and_releases_the_lock() {
 		// Set up wpdb with tracking from the start (can't use mock_wpdb_lock
 		// because we need to capture specific calls).
 		$query_calls  = array();
@@ -864,6 +873,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
@@ -883,15 +893,19 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
 		$order->shouldReceive( 'delete_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
-		$order->shouldReceive( 'save' )->once()->andThrow( new \RuntimeException( 'DB down' ) );
-		$order->shouldReceive( 'save_meta_data' )->once()->andThrow( new \RuntimeException( 'DB still down' ) );
+		// The ID's save throws on both tries, so the order is never marked sent.
+		$order->shouldReceive( 'save' )->never();
+		$order->shouldReceive( 'save_meta_data' )->twice()->andThrow( new \RuntimeException( 'DB down' ) );
 
 		$this->fulfillment->handle_order_processing( 100, $order );
 
 		// Lock acquire (DELETE + INSERT IGNORE) + send record INSERT + durable marker INSERT = 4 query() calls.
+		// The marker was written before the saves, so it isn't written again.
 		$this->assertCount( 4, $query_calls, 'Expected 4 $wpdb->query() calls (lock acquire, send record, durable marker).' );
-		// The marker holds the result, so the send record goes, and the lock is released.
-		$this->assertContains( array( 'option_name' => '_kunaki_sending_100' ), $delete_calls );
+		// The marker holds the result and the send record stays: the next retry
+		// cron run finds both and marks the order sent. The lock is released.
+		$this->assertNotContains( array( 'option_name' => '_kunaki_sending_100' ), $delete_calls );
+		$this->assertNotContains( array( 'option_name' => '_kunaki_submitted_100' ), $delete_calls );
 		$this->assertContains( array( 'option_name' => '_kunaki_lock_100' ), $delete_calls );
 	}
 
@@ -904,12 +918,13 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$wpdb->shouldReceive( 'prepare' )->andReturnUsing( function () { return 'prepared_query'; } );
 		$wpdb->shouldReceive( 'get_var' )->andReturn( null );
 
-		// Track query() calls: lock acquire and the send record succeed (calls 1-3), durable marker fails (call 4).
+		// Track query() calls: lock acquire and the send record succeed (calls 1-3), both durable marker writes fail (calls 4-5).
 		$wpdb->shouldReceive( 'query' )->andReturnUsing( function ( $sql ) use ( &$query_calls ) {
 			$query_calls[] = $sql;
 			// First two calls are lock acquire (DELETE expired + INSERT IGNORE),
 			// the third the send record's INSERT IGNORE.
-			// Fourth call is the durable marker INSERT — return 0 to simulate failure.
+			// The fourth and fifth are the durable marker's INSERT, before the
+			// saves and again after they fail — return 0 to simulate failure.
 			return count( $query_calls ) <= 3 ? 1 : 0;
 		} );
 		$wpdb->shouldReceive( 'delete' )->andReturnUsing( function ( $table, $where ) use ( &$delete_calls ) {
@@ -927,6 +942,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
@@ -946,13 +962,13 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
 		$order->shouldReceive( 'delete_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
-		$order->shouldReceive( 'save' )->once()->andThrow( new \RuntimeException( 'DB down' ) );
-		$order->shouldReceive( 'save_meta_data' )->once()->andThrow( new \RuntimeException( 'DB still down' ) );
+		$order->shouldReceive( 'save' )->never();
+		$order->shouldReceive( 'save_meta_data' )->twice()->andThrow( new \RuntimeException( 'DB down' ) );
 
 		$this->fulfillment->handle_order_processing( 100, $order );
 
-		// Lock acquire (DELETE + INSERT IGNORE) + send record INSERT + durable marker INSERT = 4 query() calls.
-		$this->assertCount( 4, $query_calls, 'Expected 4 $wpdb->query() calls (lock acquire, send record, durable marker).' );
+		// Lock acquire (DELETE + INSERT IGNORE) + send record INSERT + durable marker INSERT, twice = 5 query() calls.
+		$this->assertCount( 5, $query_calls, 'Expected 5 $wpdb->query() calls (lock acquire, send record, durable marker twice).' );
 		// Nothing deleted: the lock is retained, and the send record stays so the
 		// order is held, not sent again, once the lock expires.
 		$this->assertEmpty( $delete_calls, 'Lock and send record must be retained when durable marker write fails.' );
@@ -1733,7 +1749,14 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturnUsing( function ( $item_id ) use ( $refunded ) {
 			return $refunded[ $item_id ];
 		} );
-		$this->setup_shipping_methods_on_order( $order );
+		if ( $this->no_kunaki_shipping_line ) {
+			// What the customer picked while the plugin was inactive.
+			$other = Mockery::mock( 'WC_Order_Item_Shipping' );
+			$other->shouldReceive( 'get_method_id' )->andReturn( 'flat_rate' );
+			$order->shouldReceive( 'get_shipping_methods' )->andReturn( array( $other ) );
+		} else {
+			$this->setup_shipping_methods_on_order( $order );
+		}
 		$this->setup_address_on_order( $order );
 
 		Functions\when( 'wc_get_order' )->justReturn( $order );
@@ -1842,6 +1865,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
@@ -1955,29 +1979,32 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->assertSame( 1, $meta['_kunaki_fulfillment_attempts'], 'An open circuit uses no attempt.' );
 	}
 
-	/**
-	 * @dataProvider saved_results_of_a_send_whose_order_would_not_save
-	 */
-	public function test_send_record_is_cleared_when_the_result_is_saved_another_way( $meta_save_throws, $kept ) {
-		$meta                   = new \ArrayObject();
-		list( $order, $db )     = $this->ready_to_send( $meta );
-		$this->save_throws      = true;
-		$this->meta_save_throws = $meta_save_throws;
+	public function test_send_record_is_cleared_when_the_order_is_saved_as_sent_by_its_meta_alone() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$this->save_throws  = true;
 
 		$this->fulfillment->handle_order_processing( 100, $order );
 
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
 		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows );
 		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
-		foreach ( $kept as $name => $value ) {
-			$this->assertSame( $value, $db->rows[ $name ] );
-		}
 	}
 
-	public function saved_results_of_a_send_whose_order_would_not_save() {
-		return array(
-			'its meta saved'                 => array( false, array() ),
-			'the durable submitted marker'   => array( true, array( '_kunaki_submitted_100' => 'KUN777' ) ),
-		);
+	public function test_send_record_stays_when_only_the_durable_marker_holds_the_kunaki_order_id() {
+		$meta                   = new \ArrayObject();
+		list( $order, $db )     = $this->ready_to_send( $meta );
+		$this->save_throws      = true;
+		$this->meta_save_throws = true;
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// The next retry cron run finds both and marks the order sent from the marker.
+		$this->assertArrayNotHasKey( '_kunaki_submitted', $meta );
+		$this->assertSame( 'KUN777', $db->rows['_kunaki_submitted_100'] );
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
 	}
 
 	public function test_send_record_stays_when_nothing_about_the_result_could_be_saved() {
@@ -2175,8 +2202,9 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	public function test_a_sent_order_whose_save_is_lost_is_marked_sent_by_saving_its_meta_again() {
 		$meta               = new \ArrayObject();
 		list( $order, $db ) = $this->ready_to_send( $meta );
-		// The first read-back finds it unsaved, the one after save_meta_data() finds it saved.
-		$answers                            = array( false, true );
+		// The ID, saved on its own, reads back. Then the read-back after save()
+		// finds the order not marked sent, the one after save_meta_data() finds it so.
+		$answers                            = array( true, false, true );
 		FulfillmentWithReadBack::$read_back = function () use ( &$answers ) {
 			return array_shift( $answers );
 		};
@@ -2184,24 +2212,223 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->fulfillment->handle_order_processing( 100, $order );
 
 		$sent_as = array( '_kunaki_submitted' => 'yes', '_kunaki_order_id' => 'KUN777' );
-		$this->assertSame( array( $sent_as, $sent_as ), FulfillmentWithReadBack::$asked );
-		$this->assertSame( 1, $this->meta_saves );
+		$this->assertSame( array( array( '_kunaki_order_id' => 'KUN777' ), $sent_as, $sent_as ), FulfillmentWithReadBack::$asked );
+		$this->assertSame( 2, $this->meta_saves, 'The ID on its own, then the order marked sent.' );
 		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows );
 		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
 		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
 	}
 
-	public function test_a_sent_order_whose_saves_are_all_lost_keeps_kunakis_id_in_its_backup_record() {
+	public function test_a_sent_order_whose_saves_are_all_lost_keeps_kunakis_id_in_its_backup_record_and_its_send_record() {
 		$meta               = new \ArrayObject();
 		list( $order, $db ) = $this->ready_to_send( $meta );
 		$this->writes_lost( '_kunaki_submitted' );
 
 		$this->fulfillment->handle_order_processing( 100, $order );
 
-		// The next send of this order restores it as sent instead of sending it again.
+		// The ID landed, so status sync and the order's box see it meanwhile.
+		$this->assertSame( 'KUN777', $meta['_kunaki_order_id'] );
+		// Both rows stay: the next retry cron run finds them and marks the
+		// order sent from the backup, and the next send does the same.
 		$this->assertSame( 'KUN777', $db->rows['_kunaki_submitted_100'] );
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function test_a_sent_order_whose_id_write_is_lost_is_not_marked_sent() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$this->writes_lost( '_kunaki_order_id' );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertSame( array( 'request' ), array_values( array_filter( $db->log, function ( $event ) {
+			return 'request' === $event;
+		} ) ) );
+		// Marked sent with no ID, nothing would look at it again.
+		$this->assertArrayNotHasKey( '_kunaki_submitted', $meta );
+		$this->assertSame( array( array( '_kunaki_order_id' => 'KUN777' ), array( '_kunaki_order_id' => 'KUN777' ) ), FulfillmentWithReadBack::$asked );
+		// The next retry cron run finds both rows and marks it sent from the backup.
+		$this->assertSame( 'KUN777', $db->rows['_kunaki_submitted_100'] );
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function test_sent_is_only_written_after_the_id_reads_back() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		// The ID's first write is lost; every write after it lands.
+		$answers                            = array( false );
+		FulfillmentWithReadBack::$read_back = function () use ( &$answers ) {
+			return $answers ? array_shift( $answers ) : true;
+		};
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$id_alone = array( '_kunaki_order_id' => 'KUN777' );
+		$this->assertSame(
+			array( $id_alone, $id_alone, array( '_kunaki_submitted' => 'yes', '_kunaki_order_id' => 'KUN777' ) ),
+			FulfillmentWithReadBack::$asked
+		);
+		$this->assertSame( 2, $this->meta_saves, 'The ID, on its own, twice.' );
+		$this->assertSame( 1, $this->order_saves );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertSame( 'KUN777', $meta['_kunaki_order_id'] );
+		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+	}
+
+	public function test_the_backup_record_is_written_before_the_order_is_saved() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$test               = $this;
+		$saves_at_insert    = null;
+		$db->on_insert      = function ( $name ) use ( $test, &$saves_at_insert ) {
+			if ( '_kunaki_submitted_100' === $name ) {
+				$saves_at_insert = array( $test->meta_saves, $test->order_saves );
+			}
+		};
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		// A process that dies after Kunaki's answer leaves the ID where every
+		// sender looks under the lock.
+		$this->assertSame( array( 0, 0 ), $saves_at_insert );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows, 'Deleted once the order is saved as sent.' );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+	}
+
+	public function test_a_backup_record_that_cannot_be_written_first_does_not_stop_the_send_being_saved() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$db->refuse[]       = '_kunaki_submitted_100';
+		$logs               = new \ArrayObject();
+		$logger             = Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing();
+		$logger->shouldReceive( 'log' )->andReturnUsing( function ( $level, $message ) use ( $logs ) {
+			$logs[] = json_decode( $message, true );
+		} );
+		Functions\when( 'wc_get_logger' )->justReturn( $logger );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertSame( 'KUN777', $meta['_kunaki_order_id'] );
 		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
 		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+		foreach ( $logs as $entry ) {
+			$this->assertStringStartsNotWith( 'CATASTROPHIC', (string) $entry['message'] );
+		}
+	}
+
+	public function test_a_retry_whose_id_write_is_lost_leaves_the_order_held_with_its_backup_record() {
+		$meta               = new \ArrayObject( self::HELD );
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$this->writes_lost( '_kunaki_order_id' );
+
+		$result = $this->fulfillment->prepare_for_retry( 100 );
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'retry_failed', $result->get_error_code() );
+		$this->assertArrayNotHasKey( '_kunaki_submitted', $meta );
+		$this->assertSame( 'yes', $meta['_kunaki_fulfillment_exhausted'] );
+		$this->assertSame( 'KUN777', $db->rows['_kunaki_submitted_100'] );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows, "Retry's hold is its record." );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+
+		// The next Retry marks it sent from the backup record, and sends nothing.
+		$this->saves_land();
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+
+		$this->assertSame( array( 'request' ), array_values( array_filter( $db->log, function ( $event ) {
+			return 'request' === $event;
+		} ) ) );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertSame( 'KUN777', $meta['_kunaki_order_id'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $meta );
+		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows );
+	}
+
+	/**
+	 * The backup record's first insert fails, and so does the ID's save. The
+	 * insert is tried again, and once it is written the order is left to it:
+	 * the send record stays for the next retry cron run, and the lock goes.
+	 */
+	public function test_a_backup_record_written_on_its_second_try_keeps_the_send_record_and_releases_the_lock() {
+		$meta               = new \ArrayObject();
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$db->refuse_once[]  = '_kunaki_submitted_100';
+		$this->writes_lost( '_kunaki_order_id' );
+		$logs   = new \ArrayObject();
+		$logger = Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing();
+		$logger->shouldReceive( 'log' )->andReturnUsing( function ( $level, $message ) use ( $logs ) {
+			$logs[] = (string) json_decode( $message, true )['message'];
+		} );
+		Functions\when( 'wc_get_logger' )->justReturn( $logger );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertArrayNotHasKey( '_kunaki_submitted', $meta );
+		$this->assertSame( 'KUN777', $db->rows['_kunaki_submitted_100'] );
+		$this->assertArrayHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows, 'The backup record holds the ID, so the lock is not kept.' );
+		$critical = array_filter( (array) $logs, function ( $message ) {
+			return 0 === strpos( $message, 'CRITICAL' );
+		} );
+		$catastrophic = array_filter( (array) $logs, function ( $message ) {
+			return 0 === strpos( $message, 'CATASTROPHIC' );
+		} );
+		$this->assertCount( 1, $critical );
+		$this->assertSame( array(), $catastrophic );
+	}
+
+	/**
+	 * Every send writes the backup "sent" record before the order is saved,
+	 * and deletes it once the order is saved as sent. When that delete was
+	 * lost, the record still holds the ID Kunaki later declined. Resubmitting
+	 * must send a new Kunaki order, not mark the order sent again under the
+	 * declined ID.
+	 */
+	public function test_resubmitting_a_declined_order_sends_a_new_order_past_a_backup_record_of_the_declined_id() {
+		$meta               = new \ArrayObject( array(
+			'_kunaki_submitted'    => 'yes',
+			'_kunaki_order_id'     => 'KUNOLD',
+			'_kunaki_order_status' => 'DECLINED',
+		) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_submitted_100' => 'KUNOLD' ) );
+		$this->saves_land();
+
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+
+		$this->assertSame( array( 'request' ), array_values( array_filter( $db->log, function ( $event ) {
+			return 'request' === $event;
+		} ) ) );
+		$this->assertSame( 'KUN777', $meta['_kunaki_order_id'] );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertArrayNotHasKey( '_kunaki_order_status', $meta );
+		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows );
+	}
+
+	/**
+	 * A backup record with another ID than the declined one is Kunaki's answer
+	 * to a later send whose save was lost. Resubmitting marks the order sent
+	 * from it, and sends nothing.
+	 */
+	public function test_resubmitting_a_declined_order_keeps_a_backup_record_of_another_kunaki_order() {
+		$meta               = new \ArrayObject( array(
+			'_kunaki_submitted'    => 'yes',
+			'_kunaki_order_id'     => 'KUNOLD',
+			'_kunaki_order_status' => 'DECLINED',
+		) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_submitted_100' => 'KUNNEW' ) );
+		$this->saves_land();
+
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+
+		$this->assertNotContains( 'request', $db->log );
+		$this->assertSame( 'KUNNEW', $meta['_kunaki_order_id'] );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
 	}
 
 	public function test_a_sent_order_that_nothing_could_record_keeps_its_lock_and_send_record() {
@@ -2360,6 +2587,136 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->assertNotContains( 'request', $db->log );
 		$this->assert_held_as_interrupted( $meta );
 		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+	}
+
+	// --- A held order waits for a person: a status change doesn't send it ---
+
+	/**
+	 * Moved On hold → Processing, or Completed → Processing, a held order is
+	 * queued like any other. Only Retry sends it: for the holds made because
+	 * Kunaki may have the order already, a send is the double order the hold
+	 * is there to stop.
+	 *
+	 * @dataProvider kinds_of_hold
+	 */
+	public function test_a_status_change_does_not_send_a_held_order( array $record ) {
+		$meta               = new \ArrayObject( $record );
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assert_left_held( $record, $meta, $db );
+	}
+
+	/**
+	 * The status hook's own path: the job queue_order_submission() queued.
+	 *
+	 * @dataProvider kinds_of_hold
+	 */
+	public function test_a_queued_submission_does_not_send_a_held_order( array $record ) {
+		$meta         = new \ArrayObject( $record );
+		list( , $db ) = $this->ready_to_send( $meta );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->run_queued_submission( 100 );
+
+		$this->assert_left_held( $record, $meta, $db );
+	}
+
+	public function kinds_of_hold() {
+		$at = array( '_kunaki_fulfillment_exhausted' => 'yes', '_kunaki_fulfillment_failed_at' => '2026-12-01T14:02:00+00:00' );
+		return array(
+			'Kunaki sent no order ID'        => array( $at + array( '_kunaki_fulfillment_last_error' => 'Kunaki answered that it accepted this order but sent no Kunaki order ID.', '_kunaki_fulfillment_attempts' => 1 ) ),
+			'an automatic send interrupted'  => array( $at + array( '_kunaki_fulfillment_last_error' => "An automatic send of this order started at 2026-12-01 14:02 and stopped before Kunaki's answer was recorded." ) ),
+			'a Retry interrupted'            => array( $at + array( '_kunaki_fulfillment_last_error' => 'A Retry of this order was started at 2026-12-01 14:02 and has not recorded a result.' ) ),
+			'retries used up'                => array( $at + array( '_kunaki_fulfillment_last_error' => 'Connection timed out', '_kunaki_fulfillment_attempts' => 3 ) ),
+			'waited through a long break'    => array( $at + array( '_kunaki_fulfillment_last_error' => 'Paid while the plugin was inactive, more than a day ago.', '_kunaki_needs_shipping' => 'yes' ) ),
+			'no Kunaki shipping choice'      => array( $at + array( '_kunaki_fulfillment_last_error' => 'No matching Kunaki shipping method found on this order.', '_kunaki_needs_shipping' => 'yes' ) ),
+		);
+	}
+
+	/**
+	 * Held because it has no Kunaki shipping choice: met by a status change, it
+	 * is not failed again, so its alert isn't raised again on every move.
+	 */
+	public function test_a_held_order_with_no_shipping_choice_is_not_failed_and_alerted_again() {
+		$record = array(
+			'_kunaki_fulfillment_exhausted'  => 'yes',
+			'_kunaki_fulfillment_last_error' => 'No matching Kunaki shipping method found on this order.',
+			'_kunaki_fulfillment_failed_at'  => '2026-12-01T14:02:00+00:00',
+			'_kunaki_needs_shipping'         => 'yes',
+		);
+		$meta                          = new \ArrayObject( $record );
+		$this->no_kunaki_shipping_line = true;
+		list( $order, $db )            = $this->ready_to_send( $meta );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assert_left_held( $record, $meta, $db );
+	}
+
+	public function test_a_held_order_that_cannot_take_its_note_is_still_not_sent() {
+		$record             = array( '_kunaki_fulfillment_exhausted' => 'yes', '_kunaki_fulfillment_last_error' => 'Connection timed out' );
+		$meta               = new \ArrayObject( $record );
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$this->note_throws  = true;
+
+		// Nothing reaches the caller.
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertNotContains( 'request', $db->log );
+		$this->assertSame( $record, $meta->getArrayCopy() );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	/**
+	 * Checked before the hold: a held order Kunaki has, whose save was lost, is
+	 * marked sent from its backup record. That sends nothing.
+	 */
+	public function test_a_status_change_still_restores_a_held_order_from_its_backup_sent_record() {
+		$meta               = new \ArrayObject( array( '_kunaki_fulfillment_exhausted' => 'yes', '_kunaki_fulfillment_last_error' => 'Connection timed out' ) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_submitted_100' => 'KUN555' ) );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertNotContains( 'request', $db->log );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertSame( 'KUN555', $meta['_kunaki_order_id'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $meta );
+		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows );
+		$this->assertNotContains( array( self::HELD_NOTE, false ), $this->note_args );
+	}
+
+	/**
+	 * Checked before the hold: a send record left behind holds the order again,
+	 * with the message that says Kunaki may have it.
+	 */
+	public function test_a_status_change_still_holds_a_held_order_whose_send_left_a_record() {
+		$meta               = new \ArrayObject( array( '_kunaki_fulfillment_exhausted' => 'yes', '_kunaki_fulfillment_last_error' => 'Connection timed out' ) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_sending_100' => (string) ( time() - 600 ) ) );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertNotContains( 'request', $db->log );
+		$this->assert_held_as_interrupted( $meta );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertNotContains( array( self::HELD_NOTE, false ), $this->note_args );
+	}
+
+	/**
+	 * A held order met by anything but Retry: not sent, nothing about it
+	 * changed or saved, one private note saying so, and its lock released.
+	 */
+	private function assert_left_held( array $record, \ArrayObject $meta, $db ) {
+		$this->assertNotContains( 'request', $db->log );
+		$this->assertNotContains( 'insert:_kunaki_sending_100', $db->log );
+		$this->assertSame( $record, $meta->getArrayCopy() );
+		$this->assertSame( 0, $this->meta_saves );
+		$this->assertSame( 0, $this->order_saves );
+		$this->assertSame( array( array( self::HELD_NOTE, false ) ), $this->note_args );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
 	}
 
 	public function test_order_is_not_sent_when_its_send_cannot_be_recorded() {
@@ -3413,6 +3770,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
@@ -3432,14 +3790,19 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 		$order->shouldReceive( 'update_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
 		$order->shouldReceive( 'delete_meta_data' )->withAnyArgs()->zeroOrMoreTimes();
-		// save() throws, but save_meta_data() succeeds — no durable marker needed.
+		// save() throws, but save_meta_data() succeeds: once for the ID on its
+		// own, once more to mark the order sent.
 		$order->shouldReceive( 'save' )->once()->andThrow( new \RuntimeException( 'DB down' ) );
-		$order->shouldReceive( 'save_meta_data' )->once();
+		$order->shouldReceive( 'save_meta_data' )->twice();
+		$order->shouldReceive( 'add_order_note' )->once();
 
 		$this->fulfillment->handle_order_processing( 100, $order );
 
-		// Lock should be released (only 2 query calls: lock DELETE + INSERT, no durable marker).
-		$this->assertNotEmpty( $delete_calls, 'Lock must be released when save_meta_data() succeeds.' );
+		// Saved as sent: the lock, the send record and the durable marker written
+		// before the saves all go.
+		$this->assertContains( array( 'option_name' => '_kunaki_lock_100' ), $delete_calls );
+		$this->assertContains( array( 'option_name' => '_kunaki_sending_100' ), $delete_calls );
+		$this->assertContains( array( 'option_name' => '_kunaki_submitted_100' ), $delete_calls );
 	}
 
 	public function test_recover_orphaned_failures_deleted_order_cleans_marker() {
@@ -4724,6 +5087,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	 * @param array $rows Rows to start with: option name => value.
 	 * @return object `rows`; `log` ('insert:name', 'delete:name', plus 'request'
 	 *                from ready_to_send()); `refuse` (names whose insert fails);
+	 *                `refuse_once` (names whose first insert fails);
 	 *                `on_insert` (called with each name inserted); `sending_at_request`.
 	 */
 	private function mock_wpdb_send_rows( array $rows = array() ) {
@@ -4731,6 +5095,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$db->rows               = $rows;
 		$db->log                = array();
 		$db->refuse             = array();
+		$db->refuse_once        = array();
 		$db->on_insert          = null;
 		$db->sending_at_request = null;
 		$db->marker_searches    = array();
@@ -4774,6 +5139,11 @@ class OrderFulfillmentTest extends KunakiTestCase {
 				if ( isset( $db->rows[ $name ] ) || in_array( $name, $db->refuse, true ) ) {
 					return 0;
 				}
+				$once = array_search( $name, $db->refuse_once, true );
+				if ( false !== $once ) {
+					unset( $db->refuse_once[ $once ] );
+					return 0;
+				}
 				$db->rows[ $name ] = $value;
 				$db->log[]         = 'insert:' . $name;
 				if ( $db->on_insert ) {
@@ -4792,6 +5162,10 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$wpdb->shouldReceive( 'delete' )->andReturnUsing( function ( $table, $where ) use ( $db ) {
 			$name = $where['option_name'];
 			if ( ! isset( $db->rows[ $name ] ) ) {
+				return 0;
+			}
+			// A delete that names the value too only deletes a row that has it.
+			if ( isset( $where['option_value'] ) && (string) $where['option_value'] !== (string) $db->rows[ $name ] ) {
 				return 0;
 			}
 			unset( $db->rows[ $name ] );

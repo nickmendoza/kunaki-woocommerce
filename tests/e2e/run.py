@@ -1,4 +1,4 @@
-import base64,fcntl,html,json,os,re,select,shutil,subprocess,sys,tempfile,urllib.parse,urllib.request,http.cookiejar,time,concurrent.futures as cf
+import base64,fcntl,html,html.parser,json,os,re,select,shutil,subprocess,sys,tempfile,urllib.parse,urllib.request,http.cookiejar,time,concurrent.futures as cf
 B='http://127.0.0.1:18088'; R=[]
 def wp(*a,env=None):
     cmd=['docker','exec','-e','WORDPRESS_DEBUG=1']+sum([['-e',f'{k}={v}'] for k,v in (env or {}).items()],[])+['-i','kunakistaging-cli-1','wp']+list(a)
@@ -194,6 +194,65 @@ def record_screen():
     r=post(b,{**d,'kunaki_order_id':'12<b>'}); t('record_id: markup after a number is refused, not cleaned up and recorded','"success":false' in r and 'letters, digits and hyphens' in r and state()=='||yes',(r,state()))
     r=post(b,{**d,'kunaki_order_id':f' {kid} '}); t('record_id: the ID is recorded from the order screen','"success":true' in r and 'checked automatically' in r and state()==f'yes|{kid}|',(r,state()))
     h=b.open(U,timeout=60).read().decode(); t('record_id: the reloaded order shows the Kunaki order ID, and the field and Retry are gone',f'</strong> {kid}</p>' in h and 'kunaki-record-id' not in h and 'kunaki-retry-button' not in h,re.findall(r'<div class="kunaki-order-info">.*?</div>',h,re.S)[:1])
+class Form(html.parser.HTMLParser):
+    # The fields of the form with the given id, as a browser submits them.
+    def __init__(s,form_id):
+        super().__init__(); s.fid=form_id; s.inside=False; s.fields=[]; s.action=''; s.sel=None; s.ta=None; s.first=None
+    def handle_starttag(s,tag,a):
+        a=dict(a)
+        if tag=='form' and a.get('id')==s.fid: s.inside=True; s.action=a.get('action','')
+        if not s.inside: return
+        if tag=='input' and a.get('name') and a.get('type','text') not in ('submit','button','image','file'):
+            if a.get('type') in ('checkbox','radio') and 'checked' not in a: return
+            s.fields.append((a['name'],a.get('value','')))
+        elif tag=='select' and a.get('name'): s.sel=[a['name'],None]; s.first=None
+        elif tag=='option' and s.sel is not None:
+            if s.first is None: s.first=a.get('value','')
+            if 'selected' in a: s.sel[1]=a.get('value','')
+        elif tag=='textarea' and a.get('name'): s.ta=[a['name'],'']
+    def handle_endtag(s,tag):
+        if tag=='form' and s.inside: s.inside=False
+        if tag=='select' and s.sel is not None: s.fields.append((s.sel[0],s.sel[1] if s.sel[1] is not None else (s.first or ''))); s.sel=None
+        if tag=='textarea' and s.ta is not None: s.fields.append(tuple(s.ta)); s.ta=None
+    def handle_data(s,d):
+        if s.ta is not None: s.ta[1]+=d
+def held_screen():
+    # Held orders moved On hold and back to Processing the way a store owner does it: one with the orders list's bulk
+    # actions, one on its own edit screen. Neither is sent, and each order's screen says why, next to Retry and the
+    # Kunaki order ID field.
+    print('--- a held order moved back to Processing on the admin screens')
+    scen('held_screen_orders'); st=json.loads(wp('option','get','stage_held_orders','--format=json') or 'null')
+    a=st['no_id']['id']; w=st['waited']['id']; hpos='wc-orders' in st['no_id']['url']
+    sent=lambda: int(wp('eval','global $wpdb; $l=maybe_unserialize($wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name=\'mock_kunaki_log\'")); echo count(array_filter((array)$l,fn($b)=>false!==strpos($b,"<Order>")));') or 0)
+    state=lambda i: wp('eval',f'WC_Cache_Helper::invalidate_cache_group("orders"); clean_post_cache({i}); $o=wc_get_order({i}); echo $o->get_status()."|".$o->get_meta("_kunaki_submitted")."|".$o->get_meta("_kunaki_fulfillment_exhausted")."|".count(array_filter(wc_get_order_notes(["order_id"=>{i},"type"=>"internal"]),fn($n)=>false!==strpos($n->content,"This order was not sent to Kunaki: it is held, waiting for you.")));')
+    run=lambda: wp('eval','wp_cache_delete("mock_kunaki_log","options"); wp_cache_delete("notoptions","options"); foreach(as_get_scheduled_actions(["hook"=>"kunaki_wc_submit_order","status"=>"pending","per_page"=>-1],"ids") as $i) ActionScheduler::runner()->process_action($i,"s");')
+    b=browser(); b.open(B+'/wp-login.php').read(); b.open(urllib.request.Request(B+'/wp-login.php',data=urllib.parse.urlencode({'log':'admin','pwd':'stagepass','wp-submit':'Log In','testcookie':'1'}).encode()),timeout=60).read()
+    get=lambda u: b.open(u if u.startswith('http') else B+u,timeout=60).read().decode()
+    def bulk(status,i):
+        # Without _wp_http_referer, WooCommerce's bulk action redirects in a loop.
+        lst,key,base=('/wp-admin/admin.php?page=wc-orders','id[]',[('page','wc-orders')]) if hpos else ('/wp-admin/edit.php?post_type=shop_order','post[]',[('post_type','shop_order')])
+        m=re.search(r'name="_wpnonce" value="([^"]+)"',get(lst))
+        q=base+[('action','mark_'+status),('_wpnonce',m.group(1) if m else ''),('_wp_http_referer',lst),(key,i)]
+        get(lst.split('?')[0]+'?'+urllib.parse.urlencode(q))
+    def edit(status,i):
+        u=f'/wp-admin/admin.php?page=wc-orders&action=edit&id={i}' if hpos else f'/wp-admin/post.php?post={i}&action=edit'
+        f=Form('order' if hpos else 'post'); f.feed(get(u))
+        fields=[(k,'wc-'+status if k=='order_status' else v) for k,v in f.fields]+([] if hpos else [('save','Update')])
+        act=html.unescape(f.action) if f.action else u; act=act if act.startswith('http') else B+(act if act.startswith('/') else '/wp-admin/'+act)
+        b.open(urllib.request.Request(act,data=urllib.parse.urlencode(fields).encode()),timeout=60).read()
+        return any(k=='order_status' for k,_ in f.fields)
+    before=sent(); t('held_screen: both orders start held',state(a)=='processing||yes|0' and state(w)=='processing||yes|0',(state(a),state(w)))
+    bulk('on-hold',a); t('held_screen: the bulk action puts the held order On hold',state(a).startswith('on-hold|'),state(a))
+    bulk('processing',a); run()
+    t('held_screen: moved back to Processing with the bulk action, the held order is not sent, stays held, and gets one note',sent()==before and state(a)=='processing||yes|1',(before,sent(),state(a)))
+    found=edit('on-hold',w); t('held_screen: the edit form puts the other held order On hold',found and state(w).startswith('on-hold|'),(found,state(w)))
+    edit('processing',w); run()
+    t('held_screen: moved back to Processing on its edit screen, it is not sent either, stays held, and gets one note',sent()==before and state(w)=='processing||yes|1',(before,sent(),state(w)))
+    for i,k in ((a,'no_id'),(w,'waited')):
+        h=get(st[k]['url'])
+        t(f'held_screen: {k}: the order screen shows the note, with Retry and the Kunaki order ID field',
+          'This order was not sent to Kunaki: it is held, waiting for you.' in h and 'kunaki-retry-button' in h and 'class="kunaki-record-id"' in h,re.findall(r'<div class="kunaki-order-info">.*?</div>',h,re.S)[:1])
+    wp('eval',f'foreach([{a},{w}] as $i) wc_get_order($i)->update_status("cancelled");')
 def chrome_bin():
     # Chrome or Chromium, for the checks that run a page's own script. CHROME_BIN names one that isn't found here.
     for c in [os.environ.get('CHROME_BIN'),'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome','google-chrome','google-chrome-stable','chromium','chromium-browser']:
@@ -430,6 +489,7 @@ for mode in ['disable','enable']:
     print('--- a Retry killed while it waits for Kunaki'); scen('retry_killed')
     print('--- an automatic send killed while it waits for Kunaki'); scen('send_killed')
     print('--- the Kunaki order ID of an order Kunaki already has'); scen('record_id'); record_screen(); record_script()
+    print('--- a held order moved back to Processing'); scen('held_status_change'); held_screen()
     print('--- a save that fails without throwing'); scen('save_lost')
     update_screen(100 if mode=='disable' else 200)
 admin(); rest_api(); stampede()
