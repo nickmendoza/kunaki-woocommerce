@@ -1465,6 +1465,8 @@ class RetryQueueTest extends KunakiTestCase {
 		$order = $this->create_order_mock();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
+		// A send saves the Kunaki order ID on its own before it marks the order sent.
+		$order->shouldReceive( 'save_meta_data' )->zeroOrMoreTimes()->byDefault();
 		$order->shouldReceive( 'get_items' )->andReturn( $items );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 

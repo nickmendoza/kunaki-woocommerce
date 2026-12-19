@@ -449,73 +449,113 @@ class Kunaki_Order_Fulfillment {
 			return;
 		}
 
-		// Store Kunaki order ID and mark as submitted.
-		$order->update_meta_data( self::META_KUNAKI_ORDER_ID, $result );
-		$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
+		// Kunaki has the order. Its ID goes into the durable marker first, before
+		// the order is saved, the way record_kunaki_order_id() does: from here
+		// on, a process that dies leaves the ID where every sender looks under
+		// the lock, so the order is marked sent from it instead of being sent
+		// again. Under the lock no marker is there yet (the check above restores
+		// one and returns), so an insert that writes nothing has failed. The
+		// saves may still work, so that is only fatal if one of them fails too.
+		$marker_written = (bool) $wpdb->query( $wpdb->prepare(
+			"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+			$fallback_option,
+			$result
+		) );
+
+		// Then the ID, on its own, read back. Only then is the order marked
+		// sent: saved together, a lost write of the ID left the order marked
+		// sent with no ID, which no sender, status sync or Kunaki box looks at
+		// again. Checked in the database, not taken from the save: WooCommerce
+		// carries on when a write fails without throwing. Tried twice, setting
+		// the ID again each time: WooCommerce writes a row whose insert was
+		// lost on the next save.
 		$order->update_meta_data( '_kunaki_all_items', $has_non_kunaki ? 'no' : 'yes' );
 		$order->update_meta_data( Kunaki_Delivery_Estimator::META_SUBMITTED_AT, gmdate( 'c' ) );
 		$order->update_meta_data( self::META_ADDRESS_HASH, self::get_address_hash( $order ) );
-
-		// Clear any failure meta from previous attempts.
-		$order->delete_meta_data( self::META_FULFILLMENT_ERROR );
-		$order->delete_meta_data( self::META_FULFILLMENT_FAILED );
-		$order->delete_meta_data( self::META_FULFILLMENT_ATTEMPTS );
-		$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
-		$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
-
-		// Checked in the database, not taken from the save: WooCommerce carries
-		// on when a write fails without throwing, and an order Kunaki has that
-		// isn't marked sent here is sent again by the next status change.
-		$sent_as = array( self::META_KUNAKI_SUBMITTED => 'yes', self::META_KUNAKI_ORDER_ID => $result );
-		try {
-			$order->save();
-			if ( ! static::saved_as( $order_id, $sent_as ) ) {
-				throw new \RuntimeException( 'The order was saved without its Kunaki order ID.' );
-			}
-		} catch ( \Throwable $e ) {
-			// Order exists at Kunaki but meta failed to persist — mark submitted
-			// directly so the hook never resubmits a duplicate.
-			$order->update_meta_data( self::META_KUNAKI_ORDER_ID, $result );
-			$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
+		$saved_as_sent = false;
+		$save_error    = 'The Kunaki order ID was not in the database after saving.';
+		$id_saved      = false;
+		for ( $try = 0; $try < 2 && ! $id_saved; $try++ ) {
 			try {
+				$order->update_meta_data( self::META_KUNAKI_ORDER_ID, $result );
 				$order->save_meta_data();
+				$id_saved = static::saved_as( $order_id, array( self::META_KUNAKI_ORDER_ID => $result ) );
+			} catch ( \Throwable $e ) {
+				$save_error = $e->getMessage();
+			}
+		}
+
+		if ( $id_saved ) {
+			$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
+
+			// Clear any failure meta from previous attempts.
+			$order->delete_meta_data( self::META_FULFILLMENT_ERROR );
+			$order->delete_meta_data( self::META_FULFILLMENT_FAILED );
+			$order->delete_meta_data( self::META_FULFILLMENT_ATTEMPTS );
+			$order->delete_meta_data( self::META_FULFILLMENT_EXHAUSTED );
+			$order->delete_meta_data( self::META_FULFILLMENT_LAST_ERROR );
+
+			$sent_as = array( self::META_KUNAKI_SUBMITTED => 'yes', self::META_KUNAKI_ORDER_ID => $result );
+			try {
+				$order->save();
 				if ( ! static::saved_as( $order_id, $sent_as ) ) {
-					throw new \RuntimeException( 'The order was saved without its Kunaki order ID.' );
+					throw new \RuntimeException( 'The order was saved without being marked sent.' );
 				}
-				$outcome_saved = true;
-			} catch ( \Throwable $_ ) {
-				// Last resort: write a durable marker directly to wp_options so
-				// the order is never resubmitted, even after the lock expires.
-				$marker_written = $wpdb->query( $wpdb->prepare(
+				$saved_as_sent = true;
+			} catch ( \Throwable $e ) {
+				// A listener on the order's save can throw every time. Its meta
+				// alone may still save.
+				$save_error = $e->getMessage();
+				$order->update_meta_data( self::META_KUNAKI_ORDER_ID, $result );
+				$order->update_meta_data( self::META_KUNAKI_SUBMITTED, 'yes' );
+				try {
+					$order->save_meta_data();
+					$saved_as_sent = static::saved_as( $order_id, $sent_as );
+				} catch ( \Throwable $_ ) {
+					// Left to the marker, below.
+				}
+				if ( $saved_as_sent ) {
+					Kunaki_Logger::error( "The order's save failed after Kunaki accepted it. Its meta was saved on its own, so it is marked sent.", array( 'order_id' => $order_id, 'kunaki_order_id' => $result, 'error' => $save_error ) );
+				}
+			}
+		}
+
+		if ( ! $saved_as_sent ) {
+			// Not saved as sent. The marker holds Kunaki's ID, and the send's
+			// record stays: the next retry cron run finds both under the lock and
+			// marks the order sent from the marker, never sending it again. So
+			// does the next send, or Retry (whose hold is its record).
+			if ( ! $marker_written ) {
+				$marker_written = (bool) $wpdb->query( $wpdb->prepare(
 					"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
-					'_kunaki_submitted_' . $order_id,
+					$fallback_option,
 					$result
 				) );
-				$outcome_saved = (bool) $marker_written;
-				if ( ! $marker_written ) {
-					// Nothing persisted — keep the lock so the order can't be
-					// resubmitted until it expires and someone intervenes.
-					// Kunaki has the order, and this log is the only place its ID
-					// is kept: the order is held as an interrupted send once the
-					// lock expires, and the admin looks it up at Kunaki and
-					// records it on the order (record_kunaki_order_id()).
-					Kunaki_Logger::error( 'CATASTROPHIC — Could not write durable marker. Lock retained.', array( 'order_id' => $order_id, 'kunaki_order_id' => $result ) );
-					$retain_lock = true;
-					return;
-				}
 			}
-			Kunaki_Logger::error( 'CRITICAL — Kunaki order created but save failed. Manual reconciliation required.', array(
+			if ( ! $marker_written ) {
+				// Nothing persisted — keep the lock so the order can't be
+				// resubmitted until it expires and someone intervenes.
+				// Kunaki has the order, and this log is the only place its ID
+				// is kept: the order is held as an interrupted send once the
+				// lock expires, and the admin looks it up at Kunaki and
+				// records it on the order (record_kunaki_order_id()).
+				Kunaki_Logger::error( 'CATASTROPHIC — Could not write durable marker. Lock retained.', array( 'order_id' => $order_id, 'kunaki_order_id' => $result ) );
+				$retain_lock = true;
+				return;
+			}
+			Kunaki_Logger::error( 'CRITICAL — Kunaki order created but save failed. Its Kunaki order ID is in its durable marker, which marks it sent instead of sending it again: the next retry cron run does, for an automatic send, or the next Retry or status change.', array(
 				'order_id'        => $order_id,
 				'kunaki_order_id' => $result,
-				'error'           => $e->getMessage(),
+				'error'           => $save_error,
 			) );
 			return;
 		}
 
 		$outcome_saved = true;
 
-		// Clean up any fallback markers from previous failed attempts.
-		$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_submitted_' . $order_id ) );
+		// The order now holds what the marker written above held. A failure's
+		// marker from an earlier attempt goes too.
+		$wpdb->delete( $wpdb->options, array( 'option_name' => $fallback_option ) );
 		$wpdb->delete( $wpdb->options, array( 'option_name' => '_kunaki_failed_' . $order_id ) );
 
 		try {
@@ -534,8 +574,11 @@ class Kunaki_Order_Fulfillment {
 		Kunaki_Logger::info( 'Submitted to Kunaki.', array( 'order_id' => $order_id, 'kunaki_order_id' => $result ) );
 
 		} finally {
-			// Kept when nothing about the result was saved, or when something
-			// threw in between: whether Kunaki got the order is unknown then.
+			// Kept unless the order was saved as sent or its failure was
+			// recorded: the next retry cron run finds it, and marks the order
+			// sent from its durable marker if there is one, or holds it. Kept
+			// too when something threw in between: whether Kunaki got the
+			// order is unknown then.
 			if ( $sending_marked && $outcome_saved ) {
 				$wpdb->delete( $wpdb->options, array( 'option_name' => $sending_option ) );
 			}
