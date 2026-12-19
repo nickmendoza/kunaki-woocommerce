@@ -35,11 +35,17 @@ class OrderFulfillmentTest extends KunakiTestCase {
 	/** @var array[] The arguments of each order note added to that order. */
 	public $note_args = array();
 
+	/** @var bool Whether create_order_with_refunds()'s order has no Kunaki shipping line. */
+	public $no_kunaki_shipping_line = false;
+
 	/** Kunaki's answer to a status request for its order 567129. */
 	const STATUS_ANSWER = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>567129</OrderId><OrderStatus>PROCESSING</OrderStatus><TrackingType>NA</TrackingType><TrackingId>NA</TrackingId></Response>';
 
 	/** The statuses WooCommerce lists. The trash is not one of them. */
 	const ORDER_STATUSES = array( 'wc-processing' => 'Processing', 'wc-on-hold' => 'On hold', 'wc-completed' => 'Completed' );
+
+	/** The private note left on a held order that something other than Retry met. */
+	const HELD_NOTE = 'This order was not sent to Kunaki: it is held, waiting for you. Its Kunaki Fulfillment box says why. Retry it there to send it, or, if Kunaki already has it, enter its Kunaki order ID there.';
 
 	/** What a hold leaves on an order: it isn't known whether Kunaki has it. */
 	const HELD = array(
@@ -782,6 +788,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 		$order = $this->create_order_mock();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
 		$order->shouldReceive( 'get_items' )->andReturn( $items );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
@@ -864,6 +871,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
@@ -927,6 +935,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
@@ -1733,7 +1742,14 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturnUsing( function ( $item_id ) use ( $refunded ) {
 			return $refunded[ $item_id ];
 		} );
-		$this->setup_shipping_methods_on_order( $order );
+		if ( $this->no_kunaki_shipping_line ) {
+			// What the customer picked while the plugin was inactive.
+			$other = Mockery::mock( 'WC_Order_Item_Shipping' );
+			$other->shouldReceive( 'get_method_id' )->andReturn( 'flat_rate' );
+			$order->shouldReceive( 'get_shipping_methods' )->andReturn( array( $other ) );
+		} else {
+			$this->setup_shipping_methods_on_order( $order );
+		}
 		$this->setup_address_on_order( $order );
 
 		Functions\when( 'wc_get_order' )->justReturn( $order );
@@ -1842,6 +1858,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
@@ -2360,6 +2377,136 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->assertNotContains( 'request', $db->log );
 		$this->assert_held_as_interrupted( $meta );
 		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+	}
+
+	// --- A held order waits for a person: a status change doesn't send it ---
+
+	/**
+	 * Moved On hold → Processing, or Completed → Processing, a held order is
+	 * queued like any other. Only Retry sends it: for the holds made because
+	 * Kunaki may have the order already, a send is the double order the hold
+	 * is there to stop.
+	 *
+	 * @dataProvider kinds_of_hold
+	 */
+	public function test_a_status_change_does_not_send_a_held_order( array $record ) {
+		$meta               = new \ArrayObject( $record );
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assert_left_held( $record, $meta, $db );
+	}
+
+	/**
+	 * The status hook's own path: the job queue_order_submission() queued.
+	 *
+	 * @dataProvider kinds_of_hold
+	 */
+	public function test_a_queued_submission_does_not_send_a_held_order( array $record ) {
+		$meta         = new \ArrayObject( $record );
+		list( , $db ) = $this->ready_to_send( $meta );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->run_queued_submission( 100 );
+
+		$this->assert_left_held( $record, $meta, $db );
+	}
+
+	public function kinds_of_hold() {
+		$at = array( '_kunaki_fulfillment_exhausted' => 'yes', '_kunaki_fulfillment_failed_at' => '2026-12-01T14:02:00+00:00' );
+		return array(
+			'Kunaki sent no order ID'        => array( $at + array( '_kunaki_fulfillment_last_error' => 'Kunaki answered that it accepted this order but sent no Kunaki order ID.', '_kunaki_fulfillment_attempts' => 1 ) ),
+			'an automatic send interrupted'  => array( $at + array( '_kunaki_fulfillment_last_error' => "An automatic send of this order started at 2026-12-01 14:02 and stopped before Kunaki's answer was recorded." ) ),
+			'a Retry interrupted'            => array( $at + array( '_kunaki_fulfillment_last_error' => 'A Retry of this order was started at 2026-12-01 14:02 and has not recorded a result.' ) ),
+			'retries used up'                => array( $at + array( '_kunaki_fulfillment_last_error' => 'Connection timed out', '_kunaki_fulfillment_attempts' => 3 ) ),
+			'waited through a long break'    => array( $at + array( '_kunaki_fulfillment_last_error' => 'Paid while the plugin was inactive, more than a day ago.', '_kunaki_needs_shipping' => 'yes' ) ),
+			'no Kunaki shipping choice'      => array( $at + array( '_kunaki_fulfillment_last_error' => 'No matching Kunaki shipping method found on this order.', '_kunaki_needs_shipping' => 'yes' ) ),
+		);
+	}
+
+	/**
+	 * Held because it has no Kunaki shipping choice: met by a status change, it
+	 * is not failed again, so its alert isn't raised again on every move.
+	 */
+	public function test_a_held_order_with_no_shipping_choice_is_not_failed_and_alerted_again() {
+		$record = array(
+			'_kunaki_fulfillment_exhausted'  => 'yes',
+			'_kunaki_fulfillment_last_error' => 'No matching Kunaki shipping method found on this order.',
+			'_kunaki_fulfillment_failed_at'  => '2026-12-01T14:02:00+00:00',
+			'_kunaki_needs_shipping'         => 'yes',
+		);
+		$meta                          = new \ArrayObject( $record );
+		$this->no_kunaki_shipping_line = true;
+		list( $order, $db )            = $this->ready_to_send( $meta );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assert_left_held( $record, $meta, $db );
+	}
+
+	public function test_a_held_order_that_cannot_take_its_note_is_still_not_sent() {
+		$record             = array( '_kunaki_fulfillment_exhausted' => 'yes', '_kunaki_fulfillment_last_error' => 'Connection timed out' );
+		$meta               = new \ArrayObject( $record );
+		list( $order, $db ) = $this->ready_to_send( $meta );
+		$this->note_throws  = true;
+
+		// Nothing reaches the caller.
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertNotContains( 'request', $db->log );
+		$this->assertSame( $record, $meta->getArrayCopy() );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	/**
+	 * Checked before the hold: a held order Kunaki has, whose save was lost, is
+	 * marked sent from its backup record. That sends nothing.
+	 */
+	public function test_a_status_change_still_restores_a_held_order_from_its_backup_sent_record() {
+		$meta               = new \ArrayObject( array( '_kunaki_fulfillment_exhausted' => 'yes', '_kunaki_fulfillment_last_error' => 'Connection timed out' ) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_submitted_100' => 'KUN555' ) );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertNotContains( 'request', $db->log );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertSame( 'KUN555', $meta['_kunaki_order_id'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $meta );
+		$this->assertArrayNotHasKey( '_kunaki_submitted_100', $db->rows );
+		$this->assertNotContains( array( self::HELD_NOTE, false ), $this->note_args );
+	}
+
+	/**
+	 * Checked before the hold: a send record left behind holds the order again,
+	 * with the message that says Kunaki may have it.
+	 */
+	public function test_a_status_change_still_holds_a_held_order_whose_send_left_a_record() {
+		$meta               = new \ArrayObject( array( '_kunaki_fulfillment_exhausted' => 'yes', '_kunaki_fulfillment_last_error' => 'Connection timed out' ) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_sending_100' => (string) ( time() - 600 ) ) );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertNotContains( 'request', $db->log );
+		$this->assert_held_as_interrupted( $meta );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertNotContains( array( self::HELD_NOTE, false ), $this->note_args );
+	}
+
+	/**
+	 * A held order met by anything but Retry: not sent, nothing about it
+	 * changed or saved, one private note saying so, and its lock released.
+	 */
+	private function assert_left_held( array $record, \ArrayObject $meta, $db ) {
+		$this->assertNotContains( 'request', $db->log );
+		$this->assertNotContains( 'insert:_kunaki_sending_100', $db->log );
+		$this->assertSame( $record, $meta->getArrayCopy() );
+		$this->assertSame( 0, $this->meta_saves );
+		$this->assertSame( 0, $this->order_saves );
+		$this->assertSame( array( array( self::HELD_NOTE, false ) ), $this->note_args );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
 	}
 
 	public function test_order_is_not_sent_when_its_send_cannot_be_recorded() {
@@ -3413,6 +3560,7 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 

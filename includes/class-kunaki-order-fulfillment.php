@@ -244,8 +244,9 @@ class Kunaki_Order_Fulfillment {
 	 *
 	 * @param int           $order_id   WooCommerce order ID.
 	 * @param WC_Order|null $order      WooCommerce order object.
-	 * @param bool          $hold_saved Whether the caller has saved the order held for this send already (Retry).
-	 *                                  Then no send record is written: the hold is the record.
+	 * @param bool          $hold_saved Whether the caller is Retry, with the order saved held for this send already.
+	 *                                  Then no send record is written (the hold is the record), and a held order
+	 *                                  is sent. Any other caller leaves a held order as it is.
 	 */
 	public function handle_order_processing( $order_id, $order = null, $hold_saved = false ) {
 		if ( is_null( $order ) ) {
@@ -319,6 +320,30 @@ class Kunaki_Order_Fulfillment {
 			Kunaki_Logger::debug( 'No Kunaki products found, skipping.', array( 'order_id' => $order_id ) );
 			if ( $refunded_out ) {
 				$this->clear_failure_of_refunded_order( $order );
+			}
+			return;
+		}
+
+		// A held order waits for a person, whatever held it: every hold writes
+		// this flag. Only Retry sends one, and by then the hold is its own. A
+		// status change back to Processing queues the order like any other, and
+		// for the holds made because Kunaki may have it already, a send would be
+		// the double order the hold is there to stop. Checked here:
+		// - after the backup "sent" record and the send record, which send
+		//   nothing: an order Kunaki has is still marked sent, or held again;
+		// - after the no-products check, so a held order whose discs were all
+		//   refunded still leaves the failure lists;
+		// - before the shipping check, so an order held for its shipping isn't
+		//   failed, and alerted, again on every status change.
+		if ( ! $hold_saved && 'yes' === $order->get_meta( self::META_FULFILLMENT_EXHAUSTED ) ) {
+			Kunaki_Logger::info( 'Order is held, waiting for a person. Not sent.', array( 'order_id' => $order_id ) );
+			try {
+				$order->add_order_note(
+					__( 'This order was not sent to Kunaki: it is held, waiting for you. Its Kunaki Fulfillment box says why. Retry it there to send it, or, if Kunaki already has it, enter its Kunaki order ID there.', 'kunaki-woocommerce' ),
+					false
+				);
+			} catch ( \Throwable $_ ) {
+				// Nothing was sent or changed. The note is best effort.
 			}
 			return;
 		}

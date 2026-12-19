@@ -229,6 +229,25 @@ class RetryQueueTest extends KunakiTestCase {
 		$this->assertSame( 'yes', $this->saved['_kunaki_submitted'] );
 	}
 
+	/**
+	 * Retry is how a held order is sent: a status change doesn't send one.
+	 */
+	public function test_retry_still_sends_a_held_order() {
+		$this->create_retry_order( array(
+			'_kunaki_fulfillment_exhausted'  => 'yes',
+			'_kunaki_fulfillment_last_error' => 'Retries exhausted: Kunaki was unreachable.',
+			'_kunaki_fulfillment_attempts'   => 3,
+		), true );
+
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+
+		$this->assertCount( 1, $this->requests );
+		$this->assertSame( 'yes', $this->saved['_kunaki_submitted'] );
+		$this->assertSame( 'KUN777', $this->saved['_kunaki_order_id'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $this->saved );
+		$this->assertStringNotContainsString( 'was not sent to Kunaki', implode( "\n", $this->notes ) );
+	}
+
 	public function test_prepare_for_retry_returns_error_on_failure() {
 		$this->create_retry_order( array(
 			'_kunaki_fulfillment_error'    => 'Some error',
@@ -478,24 +497,27 @@ class RetryQueueTest extends KunakiTestCase {
 	}
 
 	/**
-	 * Not Retry: a held order put back to Processing is sent by the queued
-	 * submission. A retryable failure there makes it "retrying" too, and the
-	 * retry cron holds it again once its attempts are used up, without sending.
+	 * Retry on a held order that fails in a way worth retrying: the order is
+	 * "retrying", with a fresh run of automatic retries, and the retry cron
+	 * holds it again once those are used up. Retry is the one path where a held
+	 * order meets a retryable failure: nothing else sends a held order.
 	 */
 	public function test_retryable_failure_clears_a_held_state() {
 		$order = $this->create_retry_order( array(
 			'_kunaki_fulfillment_exhausted'  => 'yes',
 			'_kunaki_fulfillment_last_error' => 'Retries exhausted: Kunaki was unreachable.',
-			'_kunaki_fulfillment_attempts'   => 1,
+			'_kunaki_fulfillment_attempts'   => 3,
 		), true );
 		$this->kunaki_answers( new WP_Error( 'http_request_failed', 'Connection timed out' ) );
 
-		$this->fulfillment->run_queued_submission( 100 );
+		$this->fulfillment->prepare_for_retry( 100 );
 
 		$this->assertSame( 'retrying', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
 		$this->assertSame( 'Connection timed out', $this->saved['_kunaki_fulfillment_error'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $this->saved );
 		$this->assertArrayNotHasKey( '_kunaki_fulfillment_last_error', $this->saved );
-		$this->assertSame( 2, $this->saved['_kunaki_fulfillment_attempts'] );
+		// Retry resets the budget: this failure is the first of the new run.
+		$this->assertSame( 1, $this->saved['_kunaki_fulfillment_attempts'] );
 	}
 
 	/**
@@ -505,9 +527,8 @@ class RetryQueueTest extends KunakiTestCase {
 	 */
 	public function test_retryable_failure_at_max_attempts_holds_the_order_at_once() {
 		$order = $this->create_retry_order( array(
-			'_kunaki_fulfillment_exhausted'  => 'yes',
-			'_kunaki_fulfillment_last_error' => 'Retries exhausted: Kunaki was unreachable.',
-			'_kunaki_fulfillment_attempts'   => 3,
+			'_kunaki_fulfillment_error'    => 'Kunaki was unreachable.',
+			'_kunaki_fulfillment_attempts' => 2,
 		), true );
 		$this->kunaki_answers( new WP_Error( 'http_request_failed', 'Connection timed out' ) );
 		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->once()->with( 100, 'retries_exhausted', 'Connection timed out' );
@@ -518,7 +539,7 @@ class RetryQueueTest extends KunakiTestCase {
 		$this->assertSame( 'exhausted', Kunaki_Order_Fulfillment::get_failure_state( $order ) );
 		$this->assertSame( 'Connection timed out', $this->saved['_kunaki_fulfillment_last_error'] );
 		$this->assertArrayNotHasKey( '_kunaki_fulfillment_error', $this->saved );
-		$this->assertSame( 4, $this->saved['_kunaki_fulfillment_attempts'] );
+		$this->assertSame( 3, $this->saved['_kunaki_fulfillment_attempts'] );
 
 		// The cron finds nothing to send, and nothing to alert again.
 		Functions\when( 'wc_get_orders' )->justReturn( array( $order ) );
@@ -643,6 +664,7 @@ class RetryQueueTest extends KunakiTestCase {
 		$order = Mockery::mock( 'WC_Order' );
 		$order->shouldReceive( 'get_id' )->andReturn( 100 );
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '' );
 		$order->shouldReceive( 'get_items' )->andReturn( array( $item ) );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
@@ -1442,6 +1464,7 @@ class RetryQueueTest extends KunakiTestCase {
 
 		$order = $this->create_order_mock();
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_submitted' )->andReturn( '' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_exhausted' )->andReturn( '' )->byDefault();
 		$order->shouldReceive( 'get_items' )->andReturn( $items );
 		$order->shouldReceive( 'get_qty_refunded_for_item' )->andReturn( 0 );
 
