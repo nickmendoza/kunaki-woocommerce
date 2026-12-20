@@ -28,7 +28,8 @@ class CLICommandTest extends KunakiTestCase {
 	}
 
 	public function test_sync_no_pending_orders() {
-		Functions\expect( 'wc_get_orders' )->once()->andReturn( array() );
+		// Orders with notes pending, then orders in flight: neither has any.
+		Functions\expect( 'wc_get_orders' )->twice()->andReturn( array() );
 		$this->cli->shouldReceive( 'success' )
 			->with( Mockery::pattern( '/No pending/' ) )->once();
 

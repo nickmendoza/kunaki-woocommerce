@@ -457,6 +457,7 @@ for mode in ['disable','enable']:
     t(f'order storage switched to {want}',got==want,got)
     wp('option','update','mock_kunaki_mode','ok'); clear()
     scen('queue'); scen('variation'); scen('sync')
+    print('--- a status sync killed inside its save, on an order it moved out of Processing'); scen('sync_notes')
     print('--- tracking details from Kunaki in the customer email'); scen('tracking_text')
     scen('queries')
     oid=checkout_flow()

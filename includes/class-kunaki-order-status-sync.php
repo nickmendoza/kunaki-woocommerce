@@ -62,13 +62,19 @@ class Kunaki_Order_Status_Sync {
 	}
 
 	/**
-	 * Get IDs of orders that still need polling, oldest first.
+	 * Get IDs of orders that still need polling: first those with notes still
+	 * pending from an interrupted sync, then the rest oldest first.
+	 *
+	 * Pending notes are looked for whatever the order's status. The save that
+	 * writes them also moves a shipped order with only discs on it to
+	 * "completed", and a declined one to "on-hold", so after a process that
+	 * died there the order is no longer "processing". They go first because
+	 * sending them asks Kunaki nothing, so the batch limit can't hold them back.
 	 *
 	 * Mixed-cart orders stay "processing" after shipping until an admin completes
 	 * them. SHIPPED and DECLINED never change afterwards, so these are excluded
 	 * here without loading each order, and can't take up the batch limit and
-	 * starve newer orders. Orders with notes still pending from an interrupted
-	 * sync stay included so the notes get sent.
+	 * starve newer orders.
 	 *
 	 * Finished orders are subtracted in PHP because NOT EXISTS meta queries can
 	 * return false positives under HPOS, and a new order has no status meta yet.
@@ -79,10 +85,18 @@ class Kunaki_Order_Status_Sync {
 	 */
 	public function get_pending_order_ids() {
 		$base = array(
-			'status' => array( 'processing' ),
 			'limit'  => -1,
 			'return' => 'ids',
 		);
+
+		// No status: WooCommerce then queries every order status but trash.
+		/** @var int[] $pending_notes */
+		$pending_notes = wc_get_orders( $base + array(
+			'meta_key'     => '_kunaki_sync_note_pending',
+			'meta_compare' => 'EXISTS',
+		) );
+
+		$base['status'] = array( 'processing' );
 
 		/** @var int[] $order_ids */
 		$order_ids = wc_get_orders( $base + array(
@@ -92,28 +106,17 @@ class Kunaki_Order_Status_Sync {
 			'order'        => 'ASC',
 		) );
 
-		if ( empty( $order_ids ) ) {
-			return array();
+		if ( ! empty( $order_ids ) ) {
+			/** @var int[] $finished */
+			$finished = wc_get_orders( $base + array(
+				'meta_key'     => Kunaki_Order_Fulfillment::META_KUNAKI_STATUS,
+				'meta_value'   => array( 'SHIPPED', 'DECLINED' ),
+				'meta_compare' => 'IN',
+			) );
+			$order_ids = array_diff( $order_ids, $finished );
 		}
 
-		/** @var int[] $finished */
-		$finished = wc_get_orders( $base + array(
-			'meta_key'     => Kunaki_Order_Fulfillment::META_KUNAKI_STATUS,
-			'meta_value'   => array( 'SHIPPED', 'DECLINED' ),
-			'meta_compare' => 'IN',
-		) );
-
-		if ( empty( $finished ) ) {
-			return $order_ids;
-		}
-
-		/** @var int[] $pending_notes */
-		$pending_notes = wc_get_orders( $base + array(
-			'meta_key'     => '_kunaki_sync_note_pending',
-			'meta_compare' => 'EXISTS',
-		) );
-
-		return array_values( array_diff( $order_ids, array_diff( $finished, $pending_notes ) ) );
+		return array_values( array_unique( array_merge( $pending_notes, $order_ids ) ) );
 	}
 
 	/**
