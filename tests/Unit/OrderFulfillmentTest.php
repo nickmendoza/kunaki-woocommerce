@@ -2452,6 +2452,31 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
 	}
 
+	/**
+	 * The declined send saved the address it sent to. A Resubmit killed after
+	 * Kunaki answered leaves the new ID only in the backup record, and the
+	 * order marked sent from it must have the address as it is now, the one
+	 * the Resubmit sent: the old one would warn that the address changed after
+	 * the order was sent.
+	 */
+	public function test_a_restore_after_resubmitting_a_declined_order_has_the_address_as_it_is_now() {
+		$meta               = new \ArrayObject( array(
+			'_kunaki_submitted'    => 'yes',
+			'_kunaki_order_id'     => 'KUNOLD',
+			'_kunaki_order_status' => 'DECLINED',
+			'_kunaki_all_items'    => 'yes',
+			'_kunaki_address_hash' => '0123456789abcdef0123456789abcdef',
+		) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array( '_kunaki_submitted_100' => 'KUNNEW' ) );
+		$this->saves_land();
+
+		$this->assertTrue( $this->fulfillment->prepare_for_retry( 100 ) );
+
+		$this->assertNotContains( 'request', $db->log );
+		$this->assertSame( 'KUNNEW', $meta['_kunaki_order_id'] );
+		$this->assertSame( Kunaki_Order_Fulfillment::get_address_hash( $order ), $meta['_kunaki_address_hash'] );
+	}
+
 	public function test_a_sent_order_that_nothing_could_record_keeps_its_lock_and_send_record() {
 		$meta               = new \ArrayObject();
 		list( $order, $db ) = $this->ready_to_send( $meta );

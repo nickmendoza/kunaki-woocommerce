@@ -14,14 +14,15 @@ function mkq($lines,$status=null,$kunaki_line=true){ $o=wc_create_order(); $it=[
 function refund_line($order_id,$item_id,$qty){ $o=wc_get_order($order_id); $i=$o->get_item($item_id); $amt=round((float)$i->get_total()/$i->get_quantity()*$qty,2); return wc_create_refund(['order_id'=>$order_id,'amount'=>$amt,'line_items'=>[$item_id=>['qty'=>$qty,'refund_total'=>$amt]]]); }
 function run_queue(){ $n=0; foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','group'=>'kunaki-woocommerce','status'=>'pending','per_page'=>-1],'ids') as $id){ ActionScheduler::runner()->process_action($id,'stage'); $n++; } return $n; }
 function log_has($s){ foreach(get_option('mock_kunaki_log',[]) as $b) if(strpos($b,$s)!==false) return true; return false; }
-// Runs $code in a second process, killed with SIGKILL as it inserts the order meta $key (quoted, as it is in the query).
+// Runs $code in a second process, killed with SIGKILL as it writes the order meta $key (quoted, as it is in the query):
+// an INSERT, or an UPDATE of a row the order has already.
 // By default that is the write that marks an order sent: after the Kunaki order ID is saved, before "sent" is. The quotes
 // keep it from matching '_kunaki_submitted_at', or the backup sent record '_kunaki_submitted_{id}' in wp_options.
-// "'_kunaki_all_items'" is the first meta a send writes once Kunaki has answered with an ID, so a kill there leaves
-// nothing of that answer on the order: only its backup sent record holds it.
+// "'_kunaki_all_items'" is the first meta a send writes once Kunaki has answered with an ID, on an order with none of
+// what a send saves yet, so a kill there leaves nothing of that answer on the order: only its backup sent record holds it.
 function kill_at_sent($code,$key="'_kunaki_submitted'"){
  $f=<<<'F'
-add_filter('query',function($q){ if(preg_match('/^\s*INSERT/i',$q)&&(false!==strpos($q,'postmeta')||false!==strpos($q,'wc_orders_meta'))&&false!==strpos($q,KILL_KEY)) posix_kill(getmypid(),9); return $q; });
+add_filter('query',function($q){ if(preg_match('/^\s*(INSERT|UPDATE)/i',$q)&&(false!==strpos($q,'postmeta')||false!==strpos($q,'wc_orders_meta'))&&false!==strpos($q,KILL_KEY)) posix_kill(getmypid(),9); return $q; });
 F;
  $f='define("KILL_KEY",'.var_export($key,true).'); '.$f;
  return trim((string)shell_exec('wp --path=/var/www/html eval '.escapeshellarg($f.' '.$code.' echo "not killed";').' 2>&1')); }
@@ -647,6 +648,24 @@ case 'retry_killed':
  $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_lock_{$o7}"]); wp_cache_delete('mock_kunaki_log','options'); wp_cache_delete('notoptions','options');
  $r=(new Kunaki_Order_Fulfillment())->prepare_for_retry($o7); $o=$fresh($o7); $s7=$snap($o7);
  t('retry killed: the next Retry marks it sent from the backup, with its all-items flag and address hash, and no send time', true===$r && 1===$sent()-$before && $backup7 && $backup7===$o->get_meta('_kunaki_order_id') && 'yes'===$o->get_meta('_kunaki_submitted') && 'yes'===$s7['all_items'] && Kunaki_Order_Fulfillment::get_address_hash($o)===$s7['hash'] && ''===$s7['submitted_at'], [$r,$backup7,$s7,$sent()-$before,$why($o7)]);
+ $o->update_status('cancelled');
+ // A Resubmit of an order Kunaki declined, whose address was corrected first, killed as it writes the address hash, after
+ // Kunaki answered. The declined send saved the old address's hash. The order marked sent from the backup must have the
+ // address the Resubmit sent, so its box doesn't warn that the address changed after the order was sent. Killed at the
+ // hash itself: a row the order still has is updated before the new rows are inserted.
+ $o8=mk($ids['disc'],0,'processing');
+ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $q) ActionScheduler::store()->cancel_action($q);
+ $o=$fresh($o8); $old8=Kunaki_Order_Fulfillment::get_address_hash($o);
+ foreach(['_kunaki_submitted'=>'yes','_kunaki_order_id'=>'KDECL8','_kunaki_order_status'=>'DECLINED','_kunaki_all_items'=>'yes','_kunaki_address_hash'=>$old8] as $mkey=>$mval) $o->update_meta_data($mkey,$mval);
+ $o->set_shipping_address_1('2 Corrected St'); $o->save(); $before=$sent();
+ $k8=kill_at_sent('(new Kunaki_Order_Fulfillment())->prepare_for_retry('.$o8.');',"'_kunaki_address_hash'");
+ $backup8=$wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name=%s","_kunaki_submitted_{$o8}"));
+ $s8=$snap($o8);
+ t('retry killed: a Resubmit of a declined order killed as it saves the address hash leaves the new ID only in the backup sent record, and not the hash', false===strpos($k8,'not killed') && 1===$sent()-$before && $backup8 && 'KDECL8'!==$backup8 && ''===$fresh($o8)->get_meta('_kunaki_order_id') && Kunaki_Order_Fulfillment::get_address_hash($fresh($o8))!==$s8['hash'], [$k8,$backup8,$s8,$why($o8)]);
+ $wpdb->delete($wpdb->options,['option_name'=>"_kunaki_lock_{$o8}"]); wp_cache_delete('mock_kunaki_log','options'); wp_cache_delete('notoptions','options');
+ $r=(new Kunaki_Order_Fulfillment())->prepare_for_retry($o8); $o=$fresh($o8); $s8=$snap($o8);
+ ob_start(); (new Kunaki_Order_Fulfillment())->display_kunaki_order_info($o); $box8=ob_get_clean();
+ t('retry killed: the next Retry marks it sent from the backup with the corrected address, and its box gives no address warning', true===$r && 1===$sent()-$before && $backup8===$o->get_meta('_kunaki_order_id') && 'yes'===$o->get_meta('_kunaki_submitted') && Kunaki_Order_Fulfillment::get_address_hash($o)===$s8['hash'] && $old8!==$s8['hash'] && false!==strpos($box8,$backup8) && false===strpos($box8,'shipping address was changed'), [$r,$backup8,$old8,$s8,trim(preg_replace('/\s+/',' ',wp_strip_all_tags($box8)))]);
  $o->update_status('cancelled');
  if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
  break;

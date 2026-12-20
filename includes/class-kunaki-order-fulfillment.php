@@ -1377,7 +1377,9 @@ class Kunaki_Order_Fulfillment {
 		if ( $declined ) {
 			// Kunaki declined the previous submission. The admin has moved the
 			// order back to processing and explicitly asked to retry, so clear
-			// the old Kunaki order and submit a new one.
+			// the old Kunaki order and submit a new one. What the declined send
+			// saved with its ID goes too: an order marked sent from its backup
+			// record keeps a key it finds, as the new send's own.
 			$declined_order_id = (string) $order->get_meta( self::META_KUNAKI_ORDER_ID );
 			foreach ( array(
 				self::META_KUNAKI_ORDER_ID,
@@ -1386,6 +1388,7 @@ class Kunaki_Order_Fulfillment {
 				'_kunaki_tracking_type',
 				'_kunaki_tracking_id',
 				'_kunaki_all_items',
+				self::META_ADDRESS_HASH,
 				'_kunaki_sync_note_pending',
 				Kunaki_Delivery_Estimator::META_SUBMITTED_AT,
 				Kunaki_Delivery_Estimator::META_SHIPPED_AT,
