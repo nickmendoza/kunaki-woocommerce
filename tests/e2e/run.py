@@ -484,6 +484,7 @@ for mode in ['disable','enable']:
     print('--- refunds between payment and submission'); scen('refund')
     print('--- Retry while the retry cron has the order in its batch'); scen('double_retry')
     print('--- Retry on an order the retry cron is about to mark exhausted'); scen('retry_exhausted_race')
+    print('--- the circuit breaker probes with a retrying order while Kunaki stays down'); scen('probe_outage')
     print('--- the retry cron runs while a Retry is sending'); scen('retry_in_flight')
     print('--- an order cancelled while the retry cron has it in its batch'); scen('cancelled_mid_batch')
     print('--- a Retry killed while it waits for Kunaki'); scen('retry_killed')

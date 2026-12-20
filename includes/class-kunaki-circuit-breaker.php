@@ -24,13 +24,21 @@ class Kunaki_Circuit_Breaker {
 	);
 
 	/**
+	 * Whether the request pre_request() last let through is the probe.
+	 *
+	 * @var bool
+	 */
+	private $probe = false;
+
+	/**
 	 * Check if the circuit allows a request through.
 	 *
 	 * @return true|WP_Error True if allowed, WP_Error if circuit is open.
 	 */
 	public function pre_request() {
-		$raw   = get_option( self::OPTION_KEY, '' );
-		$state = $this->decode_state( $raw );
+		$this->probe = false;
+		$raw         = get_option( self::OPTION_KEY, '' );
+		$state       = $this->decode_state( $raw );
 
 		if ( 'closed' === $state['state'] ) {
 			return true;
@@ -43,6 +51,7 @@ class Kunaki_Circuit_Breaker {
 		// that's every customer.
 		if ( 0 === $wait && $this->claim_probe( $raw, $state ) ) {
 			Kunaki_Logger::info( 'Circuit breaker: half_open (allowing probe request).' );
+			$this->probe = true;
 			return true;
 		}
 
@@ -54,6 +63,20 @@ class Kunaki_Circuit_Breaker {
 				max( $wait, 1 )
 			)
 		);
+	}
+
+	/**
+	 * Whether the request pre_request() last let through is the probe: the
+	 * one request after the cooldown that finds out whether Kunaki is back.
+	 *
+	 * Its failure says Kunaki is still down, not that what it sent can't be
+	 * sent, so order submission doesn't count it as one of the order's
+	 * attempts.
+	 *
+	 * @return bool
+	 */
+	public function is_probe() {
+		return $this->probe;
 	}
 
 	/**

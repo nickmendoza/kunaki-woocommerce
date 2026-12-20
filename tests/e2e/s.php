@@ -1188,6 +1188,43 @@ case 'double_retry':
  t('double retry: the order ahead of it was skipped for backoff, not held', ''===(string)wc_get_order($o1)->get_meta('_kunaki_fulfillment_exhausted'));
  if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
  break;
+case 'probe_outage':
+ // Kunaki stays down through several retry cron runs, with three orders retrying and nothing else in flight. After
+ // the cooldown, each run sends one of them as the circuit breaker's probe. A failed probe must use none of the
+ // orders' attempts: none is held, and no alert says an order couldn't be sent. Once Kunaki is back, the next run
+ // sends all three.
+ global $wpdb;
+ $gap=get_option('kunaki_wc_catch_up_last_gap'); delete_option('kunaki_wc_catch_up_last_gap');
+ foreach(wc_get_orders(['status'=>['processing','on-hold'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ $alert_opts=['kunaki_wc_alerts_enabled','kunaki_wc_alert_email_enabled','kunaki_wc_alert_email_address','kunaki_wc_alert_slack_enabled']; $was=array_map('get_option',array_combine($alert_opts,$alert_opts));
+ update_option('kunaki_wc_alerts_enabled','yes'); update_option('kunaki_wc_alert_email_enabled','yes'); update_option('kunaki_wc_alert_email_address','ops@example.com'); update_option('kunaki_wc_alert_slack_enabled','no');
+ delete_option(Kunaki_Alerts::OUTAGE_FLAG);
+ $GLOBALS['mails']=[]; add_filter('pre_wp_mail',function($r,$a){ if('ops@example.com'===($a['to']??'')) $GLOBALS['mails'][]=$a; return true; },10,2);
+ $run_alerts=function(){ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_send_alert','status'=>'pending','per_page'=>-1],'ids') as $a) ActionScheduler::runner()->process_action($a,'stage'); };
+ $fresh=function($id){ WC_Cache_Helper::invalidate_cache_group('orders'); clean_post_cache($id); wp_cache_flush(); return wc_get_order($id); };
+ $sent=function(){ global $wpdb; $log=maybe_unserialize($wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name='mock_kunaki_log'")); return count(array_filter((array)$log,fn($b)=>0===strpos($b,'<Order>'))); };
+ $orders=[]; for($i=0;$i<3;$i++){ $id=mk($ids['disc'],0,'processing'); foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $a) ActionScheduler::store()->cancel_action($a);
+  $o=wc_get_order($id); $o->update_meta_data('_kunaki_fulfillment_error','mock outage'); $o->update_meta_data('_kunaki_fulfillment_attempts',1); $o->save(); $orders[]=$id; }
+ // 15 minutes between cron runs: the breaker's 5-minute cooldown is over, and so is each order's backoff.
+ $later=function() use($orders,$fresh){ $s=json_decode((string)get_option('kunaki_wc_circuit_breaker'),true); if(is_array($s) && 'closed'!==$s['state']){ $s['opened_at']=time()-900; $s['probe_at']=0; $s['state']='open'; update_option('kunaki_wc_circuit_breaker',wp_json_encode($s),false); }
+  foreach($orders as $id){ $o=$fresh($id); if(''!==$o->get_meta('_kunaki_fulfillment_failed_at')){ $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c',time()-7200)); $o->save_meta_data(); } }
+  wp_cache_delete('mock_kunaki_log','options'); wp_cache_delete('notoptions','options'); wp_cache_delete('kunaki_wc_circuit_breaker','options'); WC_Cache_Helper::invalidate_cache_group('orders'); };
+ $attempts=function() use($orders,$fresh){ $r=[]; foreach($orders as $id){ $o=$fresh($id); $r[$id]=[(int)$o->get_meta('_kunaki_fulfillment_attempts'),$o->get_meta('_kunaki_fulfillment_exhausted')]; } return $r; };
+ update_option('mock_kunaki_mode','down'); delete_option('mock_kunaki_log');
+ update_option('kunaki_wc_circuit_breaker',wp_json_encode(['state'=>'open','failure_count'=>5,'last_failure_at'=>time()-900,'opened_at'=>time()-900,'probe_at'=>0]),false);
+ $probes=0; for($run=1;$run<=6;$run++){ $before=$sent(); $later(); do_action('kunaki_wc_sync_order_status'); do_action('kunaki_wc_retry_failed_orders'); $run_alerts(); $probes+=$sent()-$before; }
+ $a=$attempts(); $subjects=array_map(fn($m)=>$m['subject'],$GLOBALS['mails']);
+ t('probe outage: six runs with Kunaki down send one probe each', 6===$probes, $probes);
+ t('probe outage: the failed probes use none of the orders\' attempts, and hold none of them', array_values($a)===[[1,''],[1,''],[1,'']], $a);
+ t('probe outage: no alert says an order could not be sent', [] === array_filter($subjects,fn($x)=>false!==strpos($x,'could not be sent')), $subjects);
+ update_option('mock_kunaki_mode','ok'); $before=$sent(); $later(); do_action('kunaki_wc_retry_failed_orders'); $run_alerts();
+ $done=array_map(fn($id)=>$fresh($id)->get_meta('_kunaki_submitted'),$orders);
+ t('probe outage: once Kunaki is back, the next retry cron run sends all three', 3===$sent()-$before && ['yes','yes','yes']===$done && 'closed'===json_decode((string)get_option('kunaki_wc_circuit_breaker'),true)['state'], [$sent()-$before,$done,get_option('kunaki_wc_circuit_breaker')]);
+ foreach($orders as $id) $fresh($id)->update_status('cancelled');
+ foreach($was as $opt=>$v){ if(false===$v) delete_option($opt); else update_option($opt,$v); }
+ delete_option(Kunaki_Alerts::OUTAGE_FLAG); delete_option('kunaki_wc_circuit_breaker');
+ if(false!==$gap) update_option('kunaki_wc_catch_up_last_gap',$gap,false);
+ break;
 case 'retry_exhausted_race':
  // The retry cron decides "retries used up" for each order in its batch. An admin clicks Retry on an order that has used
  // them all (process B), which resets its retries and sends it before the cron reaches it. The cron must decide on the

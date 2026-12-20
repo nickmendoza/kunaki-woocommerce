@@ -2000,6 +2000,61 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		$this->assertSame( 1, $meta['_kunaki_fulfillment_attempts'], 'An open circuit uses no attempt.' );
 	}
 
+	/**
+	 * During an outage, the one send let through after the cooldown is the
+	 * circuit breaker's probe. Failing, it says Kunaki is still down: it uses
+	 * none of the order's attempts. Counted, every retry run of an outage used
+	 * one of some order's, until each waiting order was held.
+	 */
+	public function test_a_send_that_fails_as_the_probe_uses_no_attempt() {
+		$meta               = new \ArrayObject( array( '_kunaki_fulfillment_error' => 'Earlier failure.', '_kunaki_fulfillment_attempts' => 1 ) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array(), new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' ) );
+		$options            = $this->a_probe_is_due();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertContains( 'request', $db->log, 'The send went out as the probe.' );
+		$this->assertSame( 1, $meta['_kunaki_fulfillment_attempts'] );
+		$this->assertSame( 'cURL error 28: Operation timed out', $meta['_kunaki_fulfillment_error'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $meta );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertSame( 'open', json_decode( $options['kunaki_wc_circuit_breaker'], true )['state'], 'The failed probe opens the circuit again.' );
+	}
+
+	/**
+	 * An order on its last attempt isn't held by a failed probe, and raises
+	 * no alert.
+	 */
+	public function test_a_failed_probe_does_not_hold_an_order_on_its_last_attempt() {
+		$meta               = new \ArrayObject( array( '_kunaki_fulfillment_error' => 'Earlier failure.', '_kunaki_fulfillment_attempts' => 2 ) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array(), new WP_Error( 'http_request_failed', 'cURL error 7: Failed to connect' ) );
+		$this->a_probe_is_due();
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertContains( 'request', $db->log );
+		$this->assertSame( 2, $meta['_kunaki_fulfillment_attempts'] );
+		$this->assertSame( 'cURL error 7: Failed to connect', $meta['_kunaki_fulfillment_error'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $meta );
+	}
+
+	/**
+	 * A probe Kunaki answers is not an outage: Kunaki is back, and turned the
+	 * order down. That counts, as any send's answer does.
+	 */
+	public function test_a_probe_that_kunaki_answers_with_an_error_uses_an_attempt() {
+		$meta               = new \ArrayObject( array( '_kunaki_fulfillment_error' => 'Earlier failure.', '_kunaki_fulfillment_attempts' => 1 ) );
+		list( $order, $db ) = $this->ready_to_send( $meta, array(), '<Response><ErrorCode>500</ErrorCode><ErrorText>Invalid product</ErrorText></Response>' );
+		$options            = $this->a_probe_is_due();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertContains( 'request', $db->log );
+		$this->assertSame( 2, $meta['_kunaki_fulfillment_attempts'] );
+		$this->assertSame( 'closed', json_decode( $options['kunaki_wc_circuit_breaker'], true )['state'] );
+	}
+
 	public function test_send_record_is_cleared_when_the_order_is_saved_as_sent_by_its_meta_alone() {
 		$meta               = new \ArrayObject();
 		list( $order, $db ) = $this->ready_to_send( $meta );
@@ -3687,6 +3742,31 @@ class OrderFulfillmentTest extends KunakiTestCase {
 			return $response['body'];
 		} );
 		return array( $order, $db );
+	}
+
+	/**
+	 * The circuit breaker tripped ten minutes ago, so its 5-minute cooldown is
+	 * over: the next request is let through as the probe. Called after
+	 * ready_to_send(), whose wpdb it adds the probe's claim to.
+	 *
+	 * @return \ArrayObject The options, the breaker's state among them.
+	 */
+	private function a_probe_is_due() {
+		$options = $this->stub_options( array(
+			'kunaki_wc_circuit_breaker'  => wp_json_encode( array( 'state' => 'open', 'failure_count' => 5, 'last_failure_at' => time() - 600, 'opened_at' => time() - 600 ) ),
+			'kunaki_wc_circuit_cooldown' => 5,
+			'kunaki_wc_max_retries'      => 3,
+		) );
+		// The claim: an update that only matches the state the breaker read.
+		$GLOBALS['wpdb']->shouldReceive( 'update' )->andReturnUsing( function ( $table, $data, $where ) use ( $options ) {
+			if ( 'kunaki_wc_circuit_breaker' !== ( $where['option_name'] ?? '' ) || $options['kunaki_wc_circuit_breaker'] !== $where['option_value'] ) {
+				return 0;
+			}
+			$options['kunaki_wc_circuit_breaker'] = $data['option_value'];
+			return 1;
+		} );
+		Functions\when( 'wp_cache_delete' )->justReturn( true );
+		return $options;
 	}
 
 	/**

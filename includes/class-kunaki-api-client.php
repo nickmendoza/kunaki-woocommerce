@@ -253,6 +253,16 @@ class Kunaki_API_Client {
 	}
 
 	/**
+	 * Whether the last request was the circuit breaker's probe, the one
+	 * request let through after an outage to find out whether Kunaki is back.
+	 *
+	 * @return bool
+	 */
+	public function last_request_was_probe() {
+		return $this->circuit_breaker->is_probe();
+	}
+
+	/**
 	 * Send raw XML to the Kunaki endpoint and parse the response.
 	 *
 	 * @param string $xml     Raw XML body.

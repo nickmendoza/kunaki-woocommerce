@@ -125,6 +125,46 @@ class CircuitBreakerTest extends KunakiTestCase {
 		$this->assertInstanceOf( WP_Error::class, $second->pre_request() );
 	}
 
+	public function test_a_request_in_a_closed_circuit_is_not_the_probe() {
+		$cb = new Kunaki_Circuit_Breaker();
+		$this->assertTrue( $cb->pre_request() );
+		$this->assertFalse( $cb->is_probe() );
+	}
+
+	public function test_the_request_that_claims_the_probe_is_the_probe() {
+		$this->set_circuit_state( 'open', 5, time() - 400 );
+
+		$cb = new Kunaki_Circuit_Breaker();
+		$this->assertTrue( $cb->pre_request() );
+		$this->assertTrue( $cb->is_probe() );
+	}
+
+	public function test_a_caller_that_loses_the_claim_is_not_the_probe() {
+		$this->set_circuit_state( 'open', 5, time() - 400 );
+		$stale_read = $this->option_store[ Kunaki_Circuit_Breaker::OPTION_KEY ];
+		( new Kunaki_Circuit_Breaker() )->pre_request();
+		$store = &$this->option_store;
+		Functions\when( 'get_option' )->alias( function ( $key, $default = '' ) use ( &$store, $stale_read ) {
+			return Kunaki_Circuit_Breaker::OPTION_KEY === $key ? $stale_read : ( $store[ $key ] ?? $default );
+		} );
+
+		$second = new Kunaki_Circuit_Breaker();
+		$second->pre_request();
+		$this->assertFalse( $second->is_probe() );
+	}
+
+	/**
+	 * One client sends several requests. Only the one that claimed the probe is it.
+	 */
+	public function test_the_next_request_is_not_the_probe() {
+		$this->set_circuit_state( 'open', 5, time() - 400 );
+		$cb = new Kunaki_Circuit_Breaker();
+		$cb->pre_request();
+
+		$this->assertInstanceOf( WP_Error::class, $cb->pre_request(), 'The probe is still in flight.' );
+		$this->assertFalse( $cb->is_probe() );
+	}
+
 	public function test_allows_request_does_not_claim_the_probe() {
 		$cb = new Kunaki_Circuit_Breaker();
 		$this->assertTrue( $cb->allows_request() );

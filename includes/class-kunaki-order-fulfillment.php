@@ -41,6 +41,10 @@ class Kunaki_Order_Fulfillment {
 	private const RECORDED_AS_BACKUP = 'backup';
 	private const NOT_RECORDED       = '';
 
+	// The error code record_failure() is given for a send that failed as the
+	// circuit breaker's probe: it uses none of the order's attempts.
+	private const PROBE_FAILED = 'kunaki_probe_failed';
+
 	const SUBMIT_ACTION = 'kunaki_wc_submit_order';
 	const ACTION_GROUP  = 'kunaki-woocommerce';
 
@@ -426,9 +430,19 @@ class Kunaki_Order_Fulfillment {
 
 		if ( is_wp_error( $result ) ) {
 			Kunaki_Logger::error( 'Kunaki submission failed.', array( 'order_id' => $order_id, 'error' => $result->get_error_message() ) );
+			// The circuit breaker's probe, failed: Kunaki is still down. It
+			// uses none of this order's attempts, like a send the open circuit
+			// turned away. Counted, each retry run of an outage used one of
+			// some order's, until every waiting order was held. The failures
+			// that tripped the breaker did count, and so does a probe Kunaki
+			// answered.
+			$error_code = $result->get_error_code();
+			if ( $api->last_request_was_probe() && in_array( $error_code, Kunaki_Circuit_Breaker::TRIPPABLE_ERROR_CODES, true ) ) {
+				$error_code = self::PROBE_FAILED;
+			}
 			// Only counted as saved when something was: otherwise the send's
 			// record stays, and the next retry cron run holds the order.
-			$outcome_saved = self::NOT_RECORDED !== $this->record_failure( $order, $result->get_error_message(), $result->get_error_code() );
+			$outcome_saved = self::NOT_RECORDED !== $this->record_failure( $order, $result->get_error_message(), $error_code );
 			if ( ! $outcome_saved ) {
 				Kunaki_Logger::error( "Kunaki's answer could not be recorded. The send record stays, so the retry cron holds the order.", array( 'order_id' => $order_id ) );
 			}
@@ -1127,7 +1141,7 @@ class Kunaki_Order_Fulfillment {
 	 *
 	 * @param WC_Order $order         WooCommerce order.
 	 * @param string   $error_message Human-readable error description.
-	 * @param string   $error_code    WP_Error code (used to skip counting circuit-open rejections).
+	 * @param string   $error_code    WP_Error code (used to skip counting circuit-open rejections), or PROBE_FAILED.
 	 * @param bool     $permanent     Whether the error is permanent (immediately mark exhausted, skip retry).
 	 * @param bool     $alert         Whether a permanent failure raises its own alert. False when the caller reports it another way.
 	 * @return string What was saved: RECORDED_ON_ORDER when the order's meta is in the database,
@@ -1135,7 +1149,7 @@ class Kunaki_Order_Fulfillment {
 	 *                NOT_RECORDED when neither is.
 	 */
 	private function record_failure( $order, $error_message, $error_code = '', $permanent = false, $alert = true ) {
-		$skip_increment = $permanent || in_array( $error_code, array( 'kunaki_circuit_open', 'kunaki_credentials_invalid', 'kunaki_plugin_deactivated' ), true );
+		$skip_increment = $permanent || in_array( $error_code, array( 'kunaki_circuit_open', self::PROBE_FAILED, 'kunaki_credentials_invalid', 'kunaki_plugin_deactivated' ), true );
 
 		$attempts = (int) $order->get_meta( self::META_FULFILLMENT_ATTEMPTS );
 		$order->update_meta_data( self::META_FULFILLMENT_FAILED, gmdate( 'c' ) );
