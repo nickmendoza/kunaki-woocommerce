@@ -79,6 +79,38 @@ case 'sync':
  t('return counts: 3 checked, 2 changed (new + PENDING)', $r===['checked'=>3,'updated'=>2],$r);
  $sh=0; foreach(get_option('mock_kunaki_log',[]) as $b) if(strpos($b,'K'.$ship)!==false) $sh++; t('no API call for the shipped order',0===$sh);
  break;
+case 'sync_notes':
+ // A status sync killed inside save(), as WooCommerce runs the status change it saved: a shipped all-disc order is
+ // Completed by then, a declined one On hold, with the notes the sync was about to add left pending. The next sync
+ // must add them: neither order is Processing any more.
+ global $wpdb;
+ foreach(wc_get_orders(['status'=>['processing','on-hold'],'limit'=>-1,'return'=>'ids']) as $x) wc_get_order($x)->update_status('cancelled');
+ delete_option('kunaki_wc_circuit_breaker'); update_option('mock_kunaki_mode','ok'); update_option('mock_kunaki_tracking',['type'=>'USPS','id'=>'9400111']);
+ $fresh=function($id){ WC_Cache_Helper::invalidate_cache_group('orders'); clean_post_cache($id); wp_cache_flush(); return wc_get_order($id); };
+ $notes=function($id,$type=''){ return implode(' | ',array_map(fn($n)=>$n->content,wc_get_order_notes(array_filter(['order_id'=>$id,'type'=>$type])))); };
+ $GLOBALS['mails']=[]; add_filter('pre_wp_mail',function($r,$a){ $GLOBALS['mails'][]=$a; return true; },10,2);
+ foreach(['SHIPPED'=>'completed','DECLINED'=>'on-hold'] as $kstatus=>$wcstatus){
+  update_option('mock_kunaki_status',$kstatus);
+  $id=mk($ids['disc'],0,'processing'); foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_submit_order','status'=>'pending','per_page'=>-1],'ids') as $a) ActionScheduler::store()->cancel_action($a);
+  $o=wc_get_order($id); $o->set_billing_email('cust@example.test'); foreach(['_kunaki_submitted'=>'yes','_kunaki_order_id'=>'K'.$id,'_kunaki_all_items'=>'yes','_kunaki_order_status'=>'PROCESSING'] as $k=>$v) $o->update_meta_data($k,$v); $o->save();
+  $out=trim((string)shell_exec('wp --path=/var/www/html eval '.escapeshellarg("add_action('woocommerce_order_status_{$wcstatus}',function(){ posix_kill(getmypid(),9); },1); add_filter('pre_wp_mail','__return_true'); (new Kunaki_Order_Status_Sync())->sync_all_pending_orders(); echo 'not killed';").' 2>&1'));
+  $o=$fresh($id);
+  t("sync notes: $kstatus: a sync killed inside its save leaves the order {$wcstatus}, with its notes pending", false===strpos($out,'not killed') && $wcstatus===$o->get_status() && ''!==$o->get_meta('_kunaki_sync_note_pending'), [$out,$o->get_status()]);
+  $wpdb->query("DELETE FROM {$wpdb->options} WHERE option_name LIKE '\\\\_kunaki\\\\_sync\\\\_lock\\\\_%'");
+  $GLOBALS['mails']=[]; delete_option('mock_kunaki_log'); $s=new Kunaki_Order_Status_Sync(); $p=$s->get_pending_order_ids(); $r=$s->sync_all_pending_orders(); $o=$fresh($id);
+  $asked=count(array_filter((array)get_option('mock_kunaki_log',[]),fn($b)=>false!==strpos($b,'K'.$id)));
+  if('SHIPPED'===$kstatus){
+   $to_customer=array_values(array_filter($GLOBALS['mails'],fn($m)=>in_array('cust@example.test',(array)$m['to'],true)));
+   t('sync notes: SHIPPED: the next sync adds the tracking note for the customer and emails it, without asking Kunaki', in_array($id,$p,true) && false!==strpos($notes($id,'customer'),'9400111') && 1===count($to_customer) && false!==strpos((string)$to_customer[0]['message'],'9400111') && ''===$o->get_meta('_kunaki_sync_note_pending') && 'completed'===$o->get_status() && 0===$asked, [$p,$r,$notes($id),count($to_customer),$asked]);
+  } else {
+   t('sync notes: DECLINED: the next sync adds the admin note, without asking Kunaki', in_array($id,$p,true) && false!==strpos($notes($id,'internal'),'Kunaki order was DECLINED') && ''===$o->get_meta('_kunaki_sync_note_pending') && 'on-hold'===$o->get_status() && 0===$asked, [$p,$r,$notes($id),$asked]);
+  }
+  $r=$s->sync_all_pending_orders();
+  t("sync notes: $kstatus: the sync after that leaves the order alone", !in_array($id,$s->get_pending_order_ids(),true), $r);
+  $fresh($id)->update_status('cancelled');
+ }
+ update_option('mock_kunaki_status','PROCESSING'); delete_option('mock_kunaki_tracking');
+ break;
 case 'tracking_text':
  // What the customer is emailed when Kunaki reports a shipped order. A tracking code that isn't one stays out of
  // the email, with its carrier. A carrier that isn't plain stays out on its own. The admin is told where to find them.

@@ -37,9 +37,11 @@ class OrderStatusSyncTest extends KunakiTestCase {
 	}
 
 	public function test_no_pending_orders() {
-		Functions\expect( 'wc_get_orders' )->once()->andReturn( array() );
+		// Orders with notes pending, then orders in flight: neither has any.
+		Functions\expect( 'wc_get_orders' )->twice()->andReturn( array() );
+		Functions\expect( 'wc_get_order' )->never();
+		Functions\expect( 'wp_remote_post' )->never();
 		$this->sync->sync_all_pending_orders();
-		$this->addToAssertionCount( 1 ); // no exception = pass
 	}
 
 	public function test_shipped_completes_all_kunaki_order() {
@@ -640,14 +642,75 @@ class OrderStatusSyncTest extends KunakiTestCase {
 	}
 
 	public function test_sync_queries_all_order_ids() {
-		Functions\expect( 'wc_get_orders' )->once()
-			->with( Mockery::on( function ( $args ) {
-				return -1 === $args['limit'] && 'ids' === $args['return'] && 'ASC' === $args['order'];
-			} ) )
-			->andReturn( array() );
+		$captured = $this->capture_order_queries( array() );
 
 		$this->sync->sync_all_pending_orders();
-		$this->addToAssertionCount( 1 );
+
+		$in_flight = $this->query_for( $captured, Kunaki_Order_Fulfillment::META_KUNAKI_ORDER_ID );
+		$this->assertSame( -1, $in_flight['limit'] );
+		$this->assertSame( 'ids', $in_flight['return'] );
+		$this->assertSame( 'ASC', $in_flight['order'] );
+		$this->assertSame( array( 'processing' ), $in_flight['status'] );
+	}
+
+	/**
+	 * The save that writes the pending notes also moves a shipped all-disc
+	 * order to completed, and a declined one to on-hold: the query that finds
+	 * them must not be limited to processing.
+	 */
+	public function test_pending_notes_are_looked_for_whatever_the_order_status() {
+		$captured = $this->capture_order_queries( array() );
+
+		$this->sync->get_pending_order_ids();
+
+		$pending = $this->query_for( $captured, '_kunaki_sync_note_pending' );
+		$this->assertArrayNotHasKey( 'status', $pending, 'No status: WooCommerce then queries every order status but trash.' );
+		$this->assertSame( 'EXISTS', $pending['meta_compare'] );
+		$this->assertSame( -1, $pending['limit'] );
+		$this->assertSame( 'ids', $pending['return'] );
+	}
+
+	/**
+	 * A shipped all-disc order completed by a sync that died before its notes:
+	 * no order is in flight, and the next sync still sends the tracking note,
+	 * without asking Kunaki.
+	 */
+	public function test_a_completed_order_with_notes_pending_gets_them_with_no_order_in_flight() {
+		$pending = wp_json_encode( array(
+			array( 'text' => 'Kunaki order shipped! Carrier: USPS, Tracking: 9400111', 'is_customer' => true ),
+		) );
+		$order = Mockery::mock( 'WC_Order' );
+		$order->shouldReceive( 'get_id' )->andReturn( 7 );
+		$order->shouldReceive( 'get_meta' )->with( Kunaki_Order_Fulfillment::META_KUNAKI_ORDER_ID )->andReturn( 'KUN123' );
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_sync_note_pending' )->andReturn( $pending );
+
+		Functions\expect( 'wc_get_orders' )->andReturnUsing( function ( $args ) {
+			return '_kunaki_sync_note_pending' === ( $args['meta_key'] ?? '' ) ? array( 7 ) : array();
+		} );
+		Functions\when( 'wc_get_order' )->alias( function ( $id ) use ( $order ) {
+			return 7 === $id ? $order : false;
+		} );
+
+		$order->shouldReceive( 'add_order_note' )->with( Mockery::pattern( '/USPS.*9400111/' ), true )->once();
+		$order->shouldReceive( 'delete_meta_data' )->with( '_kunaki_sync_note_pending' )->once();
+		$order->shouldReceive( 'save_meta_data' )->once();
+		Functions\expect( 'wp_remote_post' )->never();
+
+		$this->assertSame( array( 'checked' => 1, 'updated' => 0 ), $this->sync->sync_all_pending_orders() );
+	}
+
+	/**
+	 * Notes pending go before the orders that ask Kunaki for their status, so
+	 * the batch limit can't hold them back.
+	 */
+	public function test_orders_with_notes_pending_come_first() {
+		$this->mock_wc_get_orders(
+			array( $this->create_order_mock( 'KUN1', 'PROCESSING' ), $this->create_order_mock( 'KUN2', 'PROCESSING' ), null ),
+			array(),
+			array( 3 )
+		);
+
+		$this->assertSame( array( 3, 1, 2 ), $this->sync->get_pending_order_ids() );
 	}
 
 	public function test_sync_respects_custom_limit() {
@@ -691,18 +754,15 @@ class OrderStatusSyncTest extends KunakiTestCase {
 	}
 
 	public function test_final_status_query_covers_shipped_and_declined() {
-		$captured = array();
-		Functions\expect( 'wc_get_orders' )->andReturnUsing( function ( $args ) use ( &$captured ) {
-			$captured[] = $args;
-			return array( 1 );
-		} );
+		$captured = $this->capture_order_queries( array( 1 ) );
 
 		$this->sync->get_pending_order_ids();
 
-		$this->assertSame( '_kunaki_order_status', $captured[1]['meta_key'] );
-		$this->assertSame( array( 'SHIPPED', 'DECLINED' ), $captured[1]['meta_value'] );
-		$this->assertSame( 'IN', $captured[1]['meta_compare'] );
-		$this->assertSame( 'ids', $captured[1]['return'] );
+		$finished = $this->query_for( $captured, '_kunaki_order_status' );
+		$this->assertSame( array( 'SHIPPED', 'DECLINED' ), $finished['meta_value'] );
+		$this->assertSame( 'IN', $finished['meta_compare'] );
+		$this->assertSame( 'ids', $finished['return'] );
+		$this->assertSame( array( 'processing' ), $finished['status'] );
 	}
 
 	public function test_sync_does_not_skip_final_status_with_pending_notes() {
@@ -871,6 +931,37 @@ class OrderStatusSyncTest extends KunakiTestCase {
 	 * @param int[] $finished      IDs the SHIPPED/DECLINED query returns.
 	 * @param int[] $pending_notes IDs the pending-notes query returns.
 	 */
+	/**
+	 * Record each wc_get_orders() query, answering each with $ids.
+	 *
+	 * @param int[] $ids What every query returns.
+	 * @return \ArrayObject The queries' arguments, in order.
+	 */
+	private function capture_order_queries( $ids ) {
+		$captured = new \ArrayObject();
+		Functions\expect( 'wc_get_orders' )->andReturnUsing( function ( $args ) use ( $captured, $ids ) {
+			$captured[] = $args;
+			return $ids;
+		} );
+		Functions\when( 'wc_get_order' )->justReturn( false );
+		return $captured;
+	}
+
+	/**
+	 * The one captured query on this meta key.
+	 *
+	 * @param \ArrayObject $captured From capture_order_queries().
+	 * @param string       $meta_key Meta key.
+	 * @return array
+	 */
+	private function query_for( $captured, $meta_key ) {
+		$found = array_values( array_filter( $captured->getArrayCopy(), function ( $args ) use ( $meta_key ) {
+			return $meta_key === ( $args['meta_key'] ?? '' );
+		} ) );
+		$this->assertCount( 1, $found, "One query on $meta_key." );
+		return $found[0];
+	}
+
 	private function mock_wc_get_orders( $orders, $finished = array(), $pending_notes = array() ) {
 		$ids = empty( $orders ) ? array() : range( 1, count( $orders ) );
 		Functions\expect( 'wc_get_orders' )->atLeast()->once()->andReturnUsing( function ( $args ) use ( $ids, $finished, $pending_notes ) {
