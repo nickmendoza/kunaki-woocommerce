@@ -591,11 +591,16 @@ class Kunaki_Order_Fulfillment {
 	/**
 	 * Mark an order sent, from the durable marker its send left.
 	 *
-	 * The marker is written when Kunaki accepted the order and the order itself
-	 * couldn't be saved. Called under the order's lock, with the order read
-	 * under it. The marker, and the send's record if it is still there, are
-	 * only deleted once the order is saved: if it isn't, the next process to
-	 * take the lock tries again.
+	 * A send writes the marker as soon as Kunaki answers with an order ID,
+	 * before it saves anything on the order, and deletes it once the order is
+	 * saved as sent. A marker still there means the send died or its saves
+	 * failed, so the order may have none of what the send saves with the ID:
+	 * that is set here too, where the order doesn't have it.
+	 *
+	 * Called under the order's lock, with the order read under it. The
+	 * marker, and the send's record if it is still there, are only deleted
+	 * once the order is saved: if it isn't, the next process to take the lock
+	 * tries again.
 	 *
 	 * @param WC_Order $order           WooCommerce order.
 	 * @param string   $kunaki_order_id The marker's value: the Kunaki order ID.
@@ -603,6 +608,7 @@ class Kunaki_Order_Fulfillment {
 	 */
 	private function restore_submitted_marker( $order, $kunaki_order_id ) {
 		Kunaki_Logger::info( 'Found fallback submitted marker, restoring meta.', array( 'order_id' => $order->get_id(), 'kunaki_order_id' => $kunaki_order_id ) );
+		$this->set_what_the_send_saves( $order );
 		if ( ! $this->save_as_sent( $order, $kunaki_order_id ) ) {
 			return false;
 		}
@@ -619,6 +625,49 @@ class Kunaki_Order_Fulfillment {
 			// The order is saved as sent. The note is best effort.
 		}
 		return true;
+	}
+
+	/**
+	 * Set what a send saves with Kunaki's order ID, for an order marked sent
+	 * from its durable marker instead.
+	 *
+	 * Only the keys the order doesn't have: a send that died part way through
+	 * its save may have saved some, and those are its own values. The rest are
+	 * as close to the send's as can be known now:
+	 * - whether every item is a Kunaki disc, from the order's items now, for
+	 *   auto-complete;
+	 * - the address hash, from the order's address now, for the warning that
+	 *   the address changed after the order was sent;
+	 * - when it was sent, from the send's record, which holds the time the
+	 *   send started and is only deleted once the order is saved. A Retry
+	 *   writes no record, and nothing else on the order says when it sent it,
+	 *   so then it is left out, as Record ID leaves it out. The delivery
+	 *   estimate skips an order without it.
+	 *
+	 * They are saved with the Kunaki order ID, in save_as_sent()'s first save.
+	 * Not checked: what stops a second send is the ID and "sent".
+	 *
+	 * @param WC_Order $order WooCommerce order, read under the lock.
+	 */
+	private function set_what_the_send_saves( $order ) {
+		global $wpdb;
+
+		if ( '' === (string) $order->get_meta( '_kunaki_all_items' ) ) {
+			list( , $has_non_kunaki ) = $this->get_kunaki_products( $order );
+			$order->update_meta_data( '_kunaki_all_items', $has_non_kunaki ? 'no' : 'yes' );
+		}
+		if ( '' === (string) $order->get_meta( self::META_ADDRESS_HASH ) ) {
+			$order->update_meta_data( self::META_ADDRESS_HASH, self::get_address_hash( $order ) );
+		}
+		if ( '' === (string) $order->get_meta( Kunaki_Delivery_Estimator::META_SUBMITTED_AT ) ) {
+			$started = (int) $wpdb->get_var( $wpdb->prepare(
+				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+				self::SENDING_MARKER_PREFIX . $order->get_id()
+			) );
+			if ( $started > 0 ) {
+				$order->update_meta_data( Kunaki_Delivery_Estimator::META_SUBMITTED_AT, gmdate( 'c', $started ) );
+			}
+		}
 	}
 
 	/**
@@ -1328,7 +1377,9 @@ class Kunaki_Order_Fulfillment {
 		if ( $declined ) {
 			// Kunaki declined the previous submission. The admin has moved the
 			// order back to processing and explicitly asked to retry, so clear
-			// the old Kunaki order and submit a new one.
+			// the old Kunaki order and submit a new one. What the declined send
+			// saved with its ID goes too: an order marked sent from its backup
+			// record keeps a key it finds, as the new send's own.
 			$declined_order_id = (string) $order->get_meta( self::META_KUNAKI_ORDER_ID );
 			foreach ( array(
 				self::META_KUNAKI_ORDER_ID,
@@ -1337,6 +1388,7 @@ class Kunaki_Order_Fulfillment {
 				'_kunaki_tracking_type',
 				'_kunaki_tracking_id',
 				'_kunaki_all_items',
+				self::META_ADDRESS_HASH,
 				'_kunaki_sync_note_pending',
 				Kunaki_Delivery_Estimator::META_SUBMITTED_AT,
 				Kunaki_Delivery_Estimator::META_SHIPPED_AT,
