@@ -57,6 +57,20 @@ class Kunaki_Circuit_Breaker {
 	}
 
 	/**
+	 * Whether the circuit is open and a probe may be sent now. Claims nothing,
+	 * unlike pre_request().
+	 *
+	 * Kunaki_API_Client::submit_order() asks this to send its rate lookup as
+	 * the probe first, so that an order is never the probe.
+	 *
+	 * @return bool
+	 */
+	public function probe_due() {
+		$state = $this->get_state();
+		return 'closed' !== $state['state'] && 0 === $this->seconds_until_probe( $state );
+	}
+
+	/**
 	 * Whether a request could currently go through, without claiming the probe.
 	 *
 	 * Batch jobs check this rather than the raw state: stopping whenever the
@@ -120,15 +134,17 @@ class Kunaki_Circuit_Breaker {
 	/**
 	 * Record the outcome of a request.
 	 *
-	 * @param SimpleXMLElement|WP_Error $result The result from send_request().
+	 * @param SimpleXMLElement|WP_Error $result       The result from send_request().
+	 * @param bool                      $probe_lookup Whether it was the API client's probe lookup, whose
+	 *                                                success closes the circuit without reporting a recovery.
 	 */
-	public function post_request( $result ) {
+	public function post_request( $result, $probe_lookup = false ) {
 		if ( is_wp_error( $result ) && $this->is_trippable_error( $result ) ) {
 			$this->record_failure();
 		} else {
 			// Any non-infrastructure result (success or business logic error)
 			// proves the API is responsive and breaks the failure streak.
-			$this->record_success();
+			$this->record_success( $probe_lookup );
 		}
 	}
 
@@ -207,6 +223,8 @@ class Kunaki_Circuit_Breaker {
 		}
 
 		if ( 'closed' === $state['state'] && $state['failure_count'] >= $threshold ) {
+			// Open again: the next close starts its own wait for a real success.
+			unset( $state['unconfirmed'] );
 			$state['state']     = 'open';
 			$state['opened_at'] = time();
 			$this->save_state( $state );
@@ -220,10 +238,11 @@ class Kunaki_Circuit_Breaker {
 		$this->save_state( $state );
 	}
 
-	private function record_success() {
+	private function record_success( $probe_lookup = false ) {
 		$state = $this->get_state();
 
-		if ( 'closed' === $state['state'] && 0 === $state['failure_count'] ) {
+		$unconfirmed = ! empty( $state['unconfirmed'] );
+		if ( 'closed' === $state['state'] && 0 === $state['failure_count'] && ( $probe_lookup || ! $unconfirmed ) ) {
 			return;
 		}
 
@@ -231,6 +250,22 @@ class Kunaki_Circuit_Breaker {
 
 		$state['state']         = 'closed';
 		$state['failure_count'] = 0;
+
+		// The probe lookup closes the circuit quietly: it proves Kunaki answers
+		// rate lookups, not that it takes orders. Announced, a partial outage
+		// (lookups answered, every order failing) sent "Kunaki API recovered"
+		// next to the "could not be sent" alerts. The recovery is reported once
+		// another request succeeds. A lookup that finds the circuit already
+		// closed by another request changes nothing but the count.
+		if ( $probe_lookup ) {
+			if ( 'closed' !== $previous ) {
+				$state['unconfirmed'] = true;
+				Kunaki_Logger::info( 'Circuit breaker: closed by the probe lookup. Recovery is reported once a request succeeds.' );
+			}
+			$this->save_state( $state );
+			return;
+		}
+		unset( $state['unconfirmed'] );
 
 		$this->save_state( $state );
 
@@ -240,7 +275,7 @@ class Kunaki_Circuit_Breaker {
 			// A request that started before the circuit tripped succeeded afterwards.
 			Kunaki_Logger::info( 'Circuit breaker: open -> closed (an earlier request succeeded).' );
 		}
-		if ( 'closed' !== $previous ) {
+		if ( 'closed' !== $previous || $unconfirmed ) {
 			$this->notify( 'kunaki_wc_circuit_breaker_closed', $state );
 		}
 	}

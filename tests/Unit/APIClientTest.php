@@ -516,40 +516,163 @@ class APIClientTest extends KunakiTestCase {
 	}
 
 	public function test_submit_order_keeps_the_order_id_when_a_breaker_listener_throws() {
-		// Kunaki accepts the order on the request that closes the circuit. If a
-		// listener on that change could throw out of submit_order(), the ID would
-		// be lost and the order submitted again.
-		$body  = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>KUN999</OrderId></Response>';
-		$state = json_encode( array( 'state' => 'half_open', 'failure_count' => 5, 'last_failure_at' => time(), 'opened_at' => time() - 999, 'probe_at' => time() - 999 ) );
-
-		Functions\when( 'get_option' )->alias( function ( $key, $default = '' ) use ( &$state ) {
-			if ( 'kunaki_wc_circuit_breaker' === $key ) {
-				return $state;
-			}
-			return 'kunaki_wc_debug_log' === $key ? 'no' : $default;
-		} );
-		Functions\when( 'update_option' )->alias( function ( $key, $value ) use ( &$state ) {
-			$state = $value;
-			return true;
-		} );
-		Functions\when( 'wp_cache_delete' )->justReturn( true );
-		Functions\when( 'wc_get_logger' )->justReturn( Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing() );
-		Functions\expect( 'wp_remote_post' )->once()->andReturn( array( 'body' => $body ) );
-		Functions\expect( 'wp_remote_retrieve_response_code' )->once()->andReturn( 200 );
-		Functions\expect( 'wp_remote_retrieve_body' )->once()->andReturn( $body );
-
-		$wpdb          = Mockery::mock( 'wpdb' );
-		$wpdb->options = 'wp_options';
-		$wpdb->shouldReceive( 'update' )->once()->andReturn( 1 ); // This request wins the probe.
-		$GLOBALS['wpdb'] = $wpdb;
-
+		// The probe lookup closes the circuit quietly, and the order is the first
+		// request to succeed after it, which reports the recovery. If a listener
+		// on that report could throw out of submit_order(), the ID would be lost
+		// and the order submitted again.
+		$order = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>KUN999</OrderId></Response>';
 		\Brain\Monkey\Actions\expectDone( 'kunaki_wc_circuit_breaker_closed' )->once()->whenHappen( function () {
 			throw new \RuntimeException( 'listener blew up' );
 		} );
 
+		list( $result, $bodies, $state ) = $this->submit_with_circuit( $this->probe_due_state(), array( self::RATES, $order ) );
+
+		$this->assertSame( 'KUN999', $result );
+		$this->assertCount( 2, $bodies );
+		$this->assertSame( 'closed', $state['state'] );
+	}
+
+	// ── submit_order() and the circuit breaker's probe ────────────────
+
+	public function test_a_closed_circuit_sends_only_the_order() {
+		list( $result, $bodies ) = $this->submit_with_circuit( null, array( '<Response><ErrorCode>0</ErrorCode><OrderId>KUN1</OrderId></Response>' ) );
+
+		$this->assertSame( 'KUN1', $result );
+		$this->assertCount( 1, $bodies );
+		$this->assertStringStartsWith( '<Order>', $bodies[0] );
+	}
+
+	/**
+	 * An order is never the probe: when one is due, a rate lookup with nothing
+	 * of the store's in it goes first, and the order once that has closed the
+	 * circuit. The order's success is what reports the recovery.
+	 */
+	public function test_a_due_probe_is_a_rate_lookup_sent_before_the_order() {
+		\Brain\Monkey\Actions\expectDone( 'kunaki_wc_circuit_breaker_closed' )->once();
+
+		list( $result, $bodies, $state ) = $this->submit_with_circuit( $this->probe_due_state(), array( self::RATES, '<Response><ErrorCode>0</ErrorCode><OrderId>KUN2</OrderId></Response>' ) );
+
+		$this->assertSame( 'KUN2', $result );
+		$this->assertCount( 2, $bodies );
+		$this->assertStringStartsWith( '<ShippingOptions>', $bodies[0] );
+		$this->assertStringContainsString( '<ProductId>' . Kunaki_API_Client::PROBE_PRODUCT_ID . '</ProductId>', $bodies[0] );
+		$this->assertStringNotContainsString( '<Password>', $bodies[0] );
+		$this->assertStringNotContainsString( 'PXZZ111111', $bodies[0], 'Nothing of the order is in the lookup.' );
+		$this->assertStringStartsWith( '<Order>', $bodies[1] );
+		$this->assertSame( 'closed', $state['state'] );
+		$this->assertArrayNotHasKey( 'unconfirmed', $state );
+	}
+
+	public function test_a_lookup_kunaki_answers_with_an_error_still_lets_the_order_go() {
+		list( $result, $bodies ) = $this->submit_with_circuit( $this->probe_due_state(), array(
+			'<Response><ErrorCode>400</ErrorCode><ErrorText>No items on a scale</ErrorText></Response>',
+			'<Response><ErrorCode>0</ErrorCode><OrderId>KUN3</OrderId></Response>',
+		) );
+
+		$this->assertSame( 'KUN3', $result );
+		$this->assertCount( 2, $bodies );
+	}
+
+	/**
+	 * @dataProvider failed_lookups
+	 */
+	public function test_a_failed_lookup_turns_the_order_away_with_its_reason( $answer, $reason ) {
+		list( $result, $bodies, $state ) = $this->submit_with_circuit( $this->probe_due_state(), array( $answer ) );
+
+		$this->assertCount( 1, $bodies, 'Only the lookup went out.' );
+		$this->assertStringStartsWith( '<ShippingOptions>', $bodies[0] );
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'kunaki_circuit_open', $result->get_error_code() );
+		$this->assertSame( 'Kunaki is still not answering (' . $reason . '), so this order was not sent. It is retried automatically once Kunaki answers.', $result->get_error_message() );
+		$this->assertSame( 'open', $state['state'] );
+		$this->assertGreaterThan( time() - 5, $state['opened_at'] );
+	}
+
+	public function failed_lookups() {
+		return array(
+			'no answer'  => array( new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' ), 'cURL error 28: Operation timed out' ),
+			'HTTP 503'   => array( array( 'response' => array( 'code' => 503 ), 'body' => 'Service Unavailable' ), 'Kunaki API returned HTTP 503' ),
+		);
+	}
+
+	public function test_an_order_sends_nothing_while_another_process_has_the_probe() {
+		$state = array( 'state' => 'half_open', 'failure_count' => 5, 'last_failure_at' => time() - 400, 'opened_at' => time() - 400, 'probe_at' => time() - 10 );
+
+		list( $result, $bodies ) = $this->submit_with_circuit( $state, array() );
+
+		$this->assertCount( 0, $bodies );
+		$this->assertSame( 'kunaki_circuit_open', $result->get_error_code() );
+		$this->assertStringStartsWith( 'Kunaki API circuit breaker is open.', $result->get_error_message() );
+	}
+
+	/** A rate lookup's answer. */
+	const RATES = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><Option><Description>USPS First Class Mail</Description><DeliveryTime>2-5 business days</DeliveryTime><Price>6.29</Price></Option></Response>';
+
+	/**
+	 * The circuit tripped ten minutes ago: its 5-minute cooldown is over.
+	 *
+	 * @return array
+	 */
+	private function probe_due_state() {
+		return array( 'state' => 'open', 'failure_count' => 5, 'last_failure_at' => time() - 600, 'opened_at' => time() - 600, 'probe_at' => 0 );
+	}
+
+	/**
+	 * Submits an order with a real circuit breaker over a stored state, answering
+	 * each request in turn from $answers (an XML body, a response array, or a
+	 * WP_Error). The probe's claim goes through a $wpdb that, like MySQL, only
+	 * updates the row if it still holds what the breaker read.
+	 *
+	 * @param array|null $state   The breaker's stored state, or null for none (closed).
+	 * @param array      $answers One per request expected.
+	 * @return array The result, the request bodies, and the breaker's state after.
+	 */
+	private function submit_with_circuit( $state, array $answers ) {
+		$store  = array( 'kunaki_wc_circuit_breaker' => null === $state ? '' : wp_json_encode( $state ) );
+		$bodies = array();
+		Functions\when( 'get_option' )->alias( function ( $key, $default = '' ) use ( &$store ) {
+			if ( 'kunaki_wc_debug_log' === $key ) {
+				return 'no';
+			}
+			return array_key_exists( $key, $store ) && '' !== $store[ $key ] ? $store[ $key ] : $default;
+		} );
+		Functions\when( 'update_option' )->alias( function ( $key, $value ) use ( &$store ) {
+			$store[ $key ] = $value;
+			return true;
+		} );
+		Functions\when( 'wp_cache_delete' )->justReturn( true );
+		Functions\when( 'wc_get_logger' )->justReturn( Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing() );
+		Functions\when( 'wp_remote_post' )->alias( function ( $url, $args ) use ( &$bodies, &$answers ) {
+			$bodies[] = $args['body'];
+			$answer   = array_shift( $answers );
+			if ( null === $answer ) {
+				throw new \RuntimeException( 'An unexpected request: ' . substr( $args['body'], 0, 40 ) );
+			}
+			return is_string( $answer ) ? array( 'response' => array( 'code' => 200 ), 'body' => $answer ) : $answer;
+		} );
+		Functions\when( 'wp_remote_retrieve_response_code' )->alias( function ( $r ) {
+			return $r['response']['code'] ?? 200;
+		} );
+		Functions\when( 'wp_remote_retrieve_body' )->alias( function ( $r ) {
+			return $r['body'] ?? '';
+		} );
+		$GLOBALS['wpdb'] = new class( $store ) {
+			public $options = 'wp_options';
+			private $store;
+			public function __construct( array &$store ) {
+				$this->store = &$store;
+			}
+			public function update( $table, $data, $where ) {
+				if ( ( $this->store[ $where['option_name'] ] ?? null ) !== $where['option_value'] ) {
+					return 0;
+				}
+				$this->store[ $where['option_name'] ] = $data['option_value'];
+				return 1;
+			}
+		};
+
 		try {
-			$client = new Kunaki_API_Client( 'u', 'p', 'TEST' );
-			$result = $client->submit_order(
+			$result = ( new Kunaki_API_Client( 'u', 'p', 'TEST' ) )->submit_order(
 				array( 'name' => 'A B', 'address_1' => '1 St', 'city' => 'NYC', 'state' => 'NY', 'postcode' => '10001', 'country' => 'United States' ),
 				'USPS First Class Mail',
 				array( array( 'product_id' => 'PXZZ111111', 'quantity' => 1 ) )
@@ -558,8 +681,8 @@ class APIClientTest extends KunakiTestCase {
 			unset( $GLOBALS['wpdb'] );
 		}
 
-		$this->assertSame( 'KUN999', $result );
-		$this->assertSame( 'closed', json_decode( $state, true )['state'] );
+		$this->assertSame( array(), $answers, 'Every answer was asked for.' );
+		return array( $result, $bodies, json_decode( (string) $store['kunaki_wc_circuit_breaker'], true ) ?: array( 'state' => 'closed' ) );
 	}
 
 	private function mock_successful_http_response_with_cb( $body, $cb = null ) {

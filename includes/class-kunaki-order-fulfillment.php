@@ -1135,6 +1135,17 @@ class Kunaki_Order_Fulfillment {
 	 *                NOT_RECORDED when neither is.
 	 */
 	private function record_failure( $order, $error_message, $error_code = '', $permanent = false, $alert = true ) {
+		// Turned away by the open circuit while it was already retrying: nothing
+		// was sent, so nothing about the order changes. It keeps the error and
+		// time of its last attempt, and gets no note. During an outage the retry
+		// cron reaches it on every run; written each time, it gained a note per
+		// run and its "Last attempt" moved on with nothing sent. Its retrying
+		// state is already saved, so this counts as recorded. The meta is read
+		// only for this code.
+		if ( 'kunaki_circuit_open' === $error_code && ! $permanent && '' !== (string) $order->get_meta( self::META_FULFILLMENT_ERROR ) ) {
+			return self::RECORDED_ON_ORDER;
+		}
+
 		$skip_increment = $permanent || in_array( $error_code, array( 'kunaki_circuit_open', 'kunaki_credentials_invalid', 'kunaki_plugin_deactivated' ), true );
 
 		$attempts = (int) $order->get_meta( self::META_FULFILLMENT_ATTEMPTS );

@@ -1986,6 +1986,101 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		);
 	}
 
+	/**
+	 * During an outage the retry cron reaches the oldest waiting order on every
+	 * run. Its rate lookup, sent as the circuit breaker's probe, fails, and the
+	 * order is turned away without being sent. Nothing about it changes: no
+	 * attempt, no hold on its last attempt, the error and time of its last real
+	 * attempt kept, and no note.
+	 */
+	public function test_while_kunaki_is_down_a_retrying_order_on_its_last_attempt_is_left_as_it_was() {
+		$before = array( '_kunaki_fulfillment_error' => 'cURL error 28: Operation timed out', '_kunaki_fulfillment_attempts' => 2, '_kunaki_fulfillment_failed_at' => '2026-12-20T10:00:00+00:00' );
+		$meta   = new \ArrayObject( $before );
+		list( $order, $db, $notes ) = $this->ready_with_a_probe_due( $meta, array( new WP_Error( 'http_request_failed', 'cURL error 7: Failed to connect' ) ) );
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->never();
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertSame( array( 'lookup' ), $this->kunaki_requests( $db ), 'Only the lookup went out.' );
+		$this->assertSame( $before, $meta->getArrayCopy() );
+		$this->assertCount( 0, $notes );
+		$this->assertArrayNotHasKey( '_kunaki_sending_100', $db->rows );
+		$this->assertArrayNotHasKey( '_kunaki_lock_100', $db->rows );
+	}
+
+	public function test_while_kunaki_is_down_an_order_not_yet_retrying_is_told_why() {
+		$meta = new \ArrayObject();
+		list( $order, $db, $notes ) = $this->ready_with_a_probe_due( $meta, array( new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' ) ) );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertSame( array( 'lookup' ), $this->kunaki_requests( $db ) );
+		$this->assertSame( 'Kunaki is still not answering (cURL error 28: Operation timed out), so this order was not sent. It is retried automatically once Kunaki answers.', $meta['_kunaki_fulfillment_error'] );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_attempts', $meta, 'Turned away, it uses no attempt.' );
+		$this->assertCount( 1, $notes );
+	}
+
+	public function test_a_retry_while_kunaki_is_down_answers_with_the_reason() {
+		$meta = new \ArrayObject( self::HELD );
+		$this->ready_with_a_probe_due( $meta, array( new WP_Error( 'http_request_failed', 'cURL error 28: Operation timed out' ) ) );
+
+		$result = $this->fulfillment->prepare_for_retry( 100 );
+
+		$this->assertInstanceOf( WP_Error::class, $result );
+		$this->assertSame( 'Kunaki is still not answering (cURL error 28: Operation timed out), so this order was not sent. It is retried automatically once Kunaki answers.', $result->get_error_message() );
+		$this->assertArrayNotHasKey( '_kunaki_fulfillment_exhausted', $meta, 'Retrying automatically again.' );
+	}
+
+	/**
+	 * Kunaki is back, but fails this one order the way an outage would. The
+	 * lookup has closed the circuit, so the failure counts like any other, and
+	 * on its last attempt the order is held with its alert. Free, the order was
+	 * the probe on every run and the circuit never closed for the others.
+	 */
+	public function test_an_order_kunaki_fails_after_the_lookup_uses_its_last_attempt_and_is_held() {
+		$meta = new \ArrayObject( array( '_kunaki_fulfillment_error' => 'Kunaki API returned HTTP 500', '_kunaki_fulfillment_attempts' => 2 ) );
+		list( $order, $db ) = $this->ready_with_a_probe_due( $meta, array( self::RATES, array( 'response' => array( 'code' => 500 ), 'body' => 'Server Error' ) ) );
+		$alerts = array();
+		Actions\expectDone( 'kunaki_wc_order_needs_attention' )->once()->whenHappen( function ( ...$args ) use ( &$alerts ) {
+			$alerts[] = $args;
+		} );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertSame( array( 'lookup', 'request' ), $this->kunaki_requests( $db ) );
+		$this->assertSame( 3, $meta['_kunaki_fulfillment_attempts'] );
+		$this->assertSame( 'yes', $meta['_kunaki_fulfillment_exhausted'] );
+		$this->assertSame( 'Kunaki API returned HTTP 500', $meta['_kunaki_fulfillment_last_error'] );
+		$this->assertSame( 100, $alerts[0][0] );
+		$this->assertSame( 'retries_exhausted', $alerts[0][1] );
+	}
+
+	public function test_an_order_kunaki_accepts_after_the_lookup_is_sent() {
+		$meta = new \ArrayObject( array( '_kunaki_fulfillment_error' => 'cURL error 28: Operation timed out', '_kunaki_fulfillment_attempts' => 1 ) );
+		list( $order, $db ) = $this->ready_with_a_probe_due( $meta, array( self::RATES, '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><OrderId>KUN777</OrderId></Response>' ) );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertSame( array( 'lookup', 'request' ), $this->kunaki_requests( $db ) );
+		$this->assertSame( 'yes', $meta['_kunaki_submitted'] );
+		$this->assertSame( 'KUN777', $meta['_kunaki_order_id'] );
+	}
+
+	/**
+	 * Only a send the open circuit turned away leaves a retrying order as it
+	 * was. An unreadable password is news: its message replaces the old one.
+	 */
+	public function test_an_unreadable_password_still_replaces_a_retrying_orders_message() {
+		$meta = new \ArrayObject( array( '_kunaki_fulfillment_error' => 'cURL error 28: Operation timed out', '_kunaki_fulfillment_attempts' => 1 ) );
+		list( $order, $db, $notes ) = $this->ready_with_a_probe_due( $meta, array(), array( 'kunaki_wc_decrypt_failed' => 'yes' ) );
+
+		$this->fulfillment->handle_order_processing( 100, $order );
+
+		$this->assertSame( array(), $this->kunaki_requests( $db ) );
+		$this->assertStringStartsWith( 'Kunaki password could not be decrypted.', $meta['_kunaki_fulfillment_error'] );
+		$this->assertCount( 1, $notes );
+	}
+
 	public function test_send_record_is_cleared_after_an_open_circuit_turns_the_send_away() {
 		$meta               = new \ArrayObject( array( '_kunaki_fulfillment_error' => 'Earlier failure.', '_kunaki_fulfillment_attempts' => 1 ) );
 		list( $order, $db ) = $this->ready_to_send( $meta, array(), null, array(
@@ -3689,6 +3784,63 @@ class OrderFulfillmentTest extends KunakiTestCase {
 		return array( $order, $db );
 	}
 
+	/** A rate lookup's answer. */
+	const RATES = '<Response><ErrorCode>0</ErrorCode><ErrorText>success</ErrorText><Option><Description>USPS First Class Mail</Description><DeliveryTime>2-5 business days</DeliveryTime><Price>6.29</Price></Option></Response>';
+
+	/**
+	 * Order 100 ready to send while the circuit breaker is open with its
+	 * cooldown over, so a probe is due. Kunaki's answers are given in turn: the
+	 * lookup's first. Each request is logged as 'lookup' or 'request'.
+	 *
+	 * @param \ArrayObject $meta    The order's meta.
+	 * @param array        $answers An XML body, a response array, or a WP_Error, per request.
+	 * @param array        $options More options.
+	 * @return array The order, the wpdb's state, the order's notes, and the options.
+	 */
+	private function ready_with_a_probe_due( \ArrayObject $meta, array $answers, array $options = array() ) {
+		$notes   = new \ArrayObject();
+		$order   = $this->create_order_with_refunds( array( array( 42, 1, 0 ) ), $meta, $notes );
+		$options = $this->stub_options( $options + array(
+			'kunaki_wc_circuit_breaker'  => wp_json_encode( array( 'state' => 'open', 'failure_count' => 5, 'last_failure_at' => time() - 600, 'opened_at' => time() - 600, 'probe_at' => 0 ) ),
+			'kunaki_wc_circuit_cooldown' => 5,
+			'kunaki_wc_max_retries'      => 3,
+		) );
+		$db = $this->mock_wpdb_send_rows( array() );
+		// The probe's claim: an update that only matches the state the breaker read.
+		$GLOBALS['wpdb']->shouldReceive( 'update' )->andReturnUsing( function ( $table, $data, $where ) use ( $options ) {
+			if ( 'kunaki_wc_circuit_breaker' !== ( $where['option_name'] ?? '' ) || $options['kunaki_wc_circuit_breaker'] !== $where['option_value'] ) {
+				return 0;
+			}
+			$options['kunaki_wc_circuit_breaker'] = $data['option_value'];
+			return 1;
+		} );
+		Functions\when( 'wp_cache_delete' )->justReturn( true );
+		Functions\when( 'wp_remote_post' )->alias( function ( $url, $args ) use ( $db, &$answers ) {
+			$db->log[] = 0 === strpos( $args['body'], '<ShippingOptions>' ) ? 'lookup' : 'request';
+			$answer    = array_shift( $answers );
+			if ( null === $answer ) {
+				throw new \RuntimeException( 'An unexpected Kunaki request.' );
+			}
+			return is_string( $answer ) ? array( 'response' => array( 'code' => 200 ), 'body' => $answer ) : $answer;
+		} );
+		Functions\when( 'wp_remote_retrieve_response_code' )->alias( function ( $response ) {
+			return $response['response']['code'] ?? 200;
+		} );
+		Functions\when( 'wp_remote_retrieve_body' )->alias( function ( $response ) {
+			return $response['body'] ?? '';
+		} );
+		return array( $order, $db, $notes, $options );
+	}
+
+	/**
+	 * The Kunaki requests in a wpdb log, in order: 'lookup' or 'request'.
+	 */
+	private function kunaki_requests( $db ) {
+		return array_values( array_filter( $db->log, function ( $event ) {
+			return 'lookup' === $event || 'request' === $event;
+		} ) );
+	}
+
 	/**
 	 * The retry cron with nothing in its batch: only the scans at its start run.
 	 *
@@ -4363,6 +4515,8 @@ class OrderFulfillmentTest extends KunakiTestCase {
 
 		// Should record error and timestamp but NOT increment attempts.
 		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_attempts' )->andReturn( '1' );
+		// Not retrying yet: a send the open circuit turns away is recorded as usual.
+		$order->shouldReceive( 'get_meta' )->with( '_kunaki_fulfillment_error' )->andReturn( '' );
 		$order->shouldReceive( 'update_meta_data' )
 			->with( '_kunaki_fulfillment_error', Mockery::type( 'string' ) )->once();
 		$order->shouldReceive( 'update_meta_data' )
