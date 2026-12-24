@@ -3,7 +3,7 @@ Contributors: mobilecodemedia
 Tags: kunaki, woocommerce, fulfillment, cd, shipping
 Requires at least: 5.8
 Tested up to: 7.1
-Stable tag: 1.6.0
+Stable tag: 1.7.0
 Requires PHP: 7.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
@@ -116,6 +116,20 @@ Yes. The plugin works with WooCommerce High-Performance Order Storage (custom or
 
 == Changelog ==
 
+= 1.7.0 =
+* Feat: An order that failed or is held here, but that you find in your Kunaki account, can be given its Kunaki order ID on the order page: enter it in the Kunaki Fulfillment box and click Record ID. The plugin checks the ID with Kunaki, marks the order as sent under it, and tracking syncs as usual. An ID Kunaki doesn't confirm, one it declined, and one another order already has are refused, with the reason shown. The messages that told you to complete such an order by hand now say to enter its ID.
+* Fix: A held order (under "Action needed") was sent to Kunaki again when its status was moved away from Processing and back. An order Kunaki already had was then made and billed twice. A held order is now only sent when you click Retry.
+* Change: Moving a held order to another status and back to Processing sends nothing, and adds an order note saying so. If you resent held orders that way, click Retry instead.
+* Fix: During a Kunaki outage, each automatic retry run could use up one attempt of a waiting order. A long outage ended with orders held and "could not be sent" alerts, after the outage alert had said they would be retried. The plugin now finds out whether Kunaki is back with a shipping rate lookup for an example product (nothing of your store's in it, and no password), not with an order. Until Kunaki answers, waiting orders are left exactly as they were.
+* Change: The "Kunaki API recovered" alert waits until a request other than that lookup has succeeded: an order, a status check or a customer's rate lookup. Kunaki answering rate lookups while it still fails every order isn't reported as a recovery.
+* Change: When that lookup is due, sending one order can take up to 60 seconds. So can a Retry click.
+* Fix: An order Kunaki accepted could be marked as sent without its Kunaki order ID, when the database lost that one write. It then had no Kunaki box, wasn't on the Kunaki Failures page, and its tracking never synced. The ID is now saved and read back first, and the order is only marked as sent once it is there.
+* Fix: A send or a Retry that was stopped just after Kunaki answered could end with the next Retry sending the order to Kunaki again. Kunaki's order ID is now recorded before anything else is saved, and the order is marked as sent from that record instead of being sent again.
+* Fix: An order marked as sent from that record was missing details a normal send saves. Its page didn't warn that the address had changed after sending, it could be left Processing when Kunaki shipped it, and it was left out of the delivery estimate.
+* Fix: If status sync was stopped just after it completed a shipped order, the customer never got the tracking note or its email. If it was stopped just after it put a declined order on hold, the order never got its "declined" note. The next sync now sends them, whatever the order's status.
+* Fix: When Kunaki names no carrier for a tracking code (it sends `NA`), the customer's email and the order's Kunaki box show the code on its own, without "Carrier: NA" or a stray dash.
+* Dev: `kunaki_wc_circuit_breaker_closed` doesn't fire when only the plugin's own rate lookup has closed the circuit. It fires once another request succeeds after it.
+
 = 1.6.0 =
 * Security: The saved Kunaki password could be read through WooCommerce's REST API by anyone who can manage WooCommerce, and with any API key of theirs, a read-only key included. It can't be read there any more, and it is now only decrypted where the plugin itself uses it. If someone who shouldn't have the password may have had such a key, change the password at Kunaki and save the new one in the settings.
 * Security: The Slack webhook URL is no longer listed in WooCommerce's REST API either. Before WooCommerce 11.1.1, an administrator's API key can still read it another way, so keep WooCommerce up to date.
@@ -199,6 +213,9 @@ Yes. The plugin works with WooCommerce High-Performance Order Storage (custom or
 * Fix: Reset retry budget when admin manually retries an exhausted order.
 
 == Upgrade Notice ==
+
+= 1.7.0 =
+Stops a held order being sent to Kunaki a second time when its status is moved back to Processing, and stops a Kunaki outage using up waiting orders' retries. Adds a way to record the Kunaki order ID of an order Kunaki already has.
 
 = 1.6.0 =
 Security update: the saved Kunaki password could be read through WooCommerce's REST API, even with a read-only API key. Also stops an order being sent to Kunaki twice when an automatic send is interrupted.
