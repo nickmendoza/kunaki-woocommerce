@@ -35,8 +35,21 @@ class Kunaki_API_Client {
 	const TIMEOUT  = 30;
 
 	/**
-	 * Shorter timeout for rate lookups — they block the customer's cart and
+	 * The product the circuit breaker's probe asks rates for: the example in
+	 * Kunaki's API documentation. The probe only needs an answer Kunaki can
+	 * give: an unknown ID is answered too (HTTP 200, ErrorCode 400, checked
+	 * 2026-12-20), and any answer that can be read closes the circuit.
+	 */
+	const PROBE_PRODUCT_ID = 'PX00LRNY2H';
+
+	/**
+	 * Shorter timeout for a customer's rate lookup — it blocks the cart and
 	 * checkout page, while order submissions run in the background.
+	 *
+	 * Not for the circuit breaker's probe lookup, which is sent in place of an
+	 * order and gets the order's TIMEOUT: given less, a Kunaki that answers
+	 * slower than this, but fast enough to take an order, would fail every
+	 * probe, and no order would be sent while the circuit is open.
 	 */
 	const RATES_TIMEOUT = 10;
 
@@ -62,6 +75,20 @@ class Kunaki_API_Client {
 	 * @return array|WP_Error      Array of shipping options or WP_Error.
 	 */
 	public function get_shipping_options( $country, $state, $postal_code, $products ) {
+		return $this->request_shipping_options( $country, $state, $postal_code, $products, false );
+	}
+
+	/**
+	 * Ask Kunaki for shipping options, for a customer or as the circuit breaker's probe.
+	 *
+	 * @param string $country      Full country name.
+	 * @param string $state        Two-letter state/province code.
+	 * @param string $postal_code  Postal/ZIP code.
+	 * @param array  $products     Array of ['product_id' => string, 'quantity' => int].
+	 * @param bool   $probe_lookup Whether this is the probe lookup, whose success closes the circuit without reporting a recovery.
+	 * @return array|WP_Error      Array of shipping options or WP_Error.
+	 */
+	private function request_shipping_options( $country, $state, $postal_code, $products, $probe_lookup ) {
 		$xml  = '<ShippingOptions>';
 		$xml .= '<Country>' . esc_xml( $country ) . '</Country>';
 		$xml .= '<State_Province>' . esc_xml( $state ) . '</State_Province>';
@@ -76,7 +103,7 @@ class Kunaki_API_Client {
 
 		$xml .= '</ShippingOptions>';
 
-		$response = $this->send_request( $xml, self::RATES_TIMEOUT );
+		$response = $this->send_request( $xml, $probe_lookup ? self::TIMEOUT : self::RATES_TIMEOUT, $probe_lookup );
 
 		if ( is_wp_error( $response ) ) {
 			return $response;
@@ -98,6 +125,13 @@ class Kunaki_API_Client {
 
 	/**
 	 * Submit an order to Kunaki.
+	 *
+	 * An order is never the circuit breaker's probe: if it failed, nothing
+	 * would say whether Kunaki is down or turns this one order down. When a
+	 * probe is due, a rate lookup (probe()) goes first, and the order is sent
+	 * only if that closed the circuit. If the lookup failed, the order is
+	 * turned away (kunaki_circuit_open, which uses none of its attempts), with
+	 * the lookup's error as the reason.
 	 *
 	 * @param array  $address              Shipping address fields.
 	 * @param string $shipping_description Must match a ShippingOptions description.
@@ -128,13 +162,40 @@ class Kunaki_API_Client {
 
 		$xml .= '</Order>';
 
+		$lookup   = $this->circuit_breaker->probe_due() ? $this->probe() : null;
 		$response = $this->send_request( $xml );
 
 		if ( is_wp_error( $response ) ) {
+			// Turned away after this lookup failed: say why, not "circuit open".
+			if ( 'kunaki_circuit_open' === $response->get_error_code() && is_wp_error( $lookup )
+				&& in_array( $lookup->get_error_code(), Kunaki_Circuit_Breaker::TRIPPABLE_ERROR_CODES, true ) ) {
+				return new WP_Error(
+					'kunaki_circuit_open',
+					sprintf(
+						/* translators: %s: the error Kunaki's rate lookup failed with */
+						__( 'Kunaki is still not answering (%s), so this order was not sent. It is retried automatically once Kunaki answers.', 'kunaki-woocommerce' ),
+						$lookup->get_error_message()
+					)
+				);
+			}
 			return $response;
 		}
 
 		return self::plain_text( $response->OrderId );
+	}
+
+	/**
+	 * The circuit breaker's probe: a rate lookup with nothing of the store's in
+	 * it and no credentials. Its failure can only mean Kunaki isn't answering.
+	 *
+	 * It is given as long to answer as the order it goes ahead of (TIMEOUT,
+	 * not a customer's RATES_TIMEOUT), so it never fails where the order
+	 * itself would have got through.
+	 *
+	 * @return array|WP_Error
+	 */
+	private function probe() {
+		return $this->request_shipping_options( 'United States', 'NY', '10001', array( array( 'product_id' => self::PROBE_PRODUCT_ID, 'quantity' => 1 ) ), true );
 	}
 
 	/**
@@ -255,11 +316,12 @@ class Kunaki_API_Client {
 	/**
 	 * Send raw XML to the Kunaki endpoint and parse the response.
 	 *
-	 * @param string $xml     Raw XML body.
-	 * @param int    $timeout Request timeout in seconds.
+	 * @param string $xml          Raw XML body.
+	 * @param int    $timeout      Request timeout in seconds.
+	 * @param bool   $probe_lookup Whether this is the circuit breaker's probe lookup.
 	 * @return SimpleXMLElement|WP_Error
 	 */
-	private function send_request( $xml, $timeout = self::TIMEOUT ) {
+	private function send_request( $xml, $timeout = self::TIMEOUT, $probe_lookup = false ) {
 		$allowed = $this->circuit_breaker->pre_request();
 		if ( is_wp_error( $allowed ) ) {
 			Kunaki_Logger::error( 'Circuit breaker prevented request.', array( 'error' => $allowed->get_error_message() ) );
@@ -278,7 +340,7 @@ class Kunaki_API_Client {
 
 		if ( is_wp_error( $response ) ) {
 			Kunaki_Logger::error( 'HTTP error.', array( 'error' => $response->get_error_message() ) );
-			$this->circuit_breaker->post_request( $response );
+			$this->circuit_breaker->post_request( $response, $probe_lookup );
 			return $response;
 		}
 
@@ -296,7 +358,7 @@ class Kunaki_API_Client {
 					$status_code
 				)
 			);
-			$this->circuit_breaker->post_request( $error );
+			$this->circuit_breaker->post_request( $error, $probe_lookup );
 			return $error;
 		}
 
@@ -316,7 +378,7 @@ class Kunaki_API_Client {
 				'kunaki_xml_error',
 				__( 'Failed to parse Kunaki API response.', 'kunaki-woocommerce' )
 			);
-			$this->circuit_breaker->post_request( $error );
+			$this->circuit_breaker->post_request( $error, $probe_lookup );
 			return $error;
 		}
 
@@ -325,11 +387,11 @@ class Kunaki_API_Client {
 			$error_text = self::plain_text( $parsed->ErrorText );
 			Kunaki_Logger::error( 'Kunaki API error.', array( 'error_code' => $error_code, 'error_text' => $error_text ) );
 			$error = new WP_Error( 'kunaki_api_error', $error_text, array( 'error_code' => $error_code ) );
-			$this->circuit_breaker->post_request( $error );
+			$this->circuit_breaker->post_request( $error, $probe_lookup );
 			return $error;
 		}
 
-		$this->circuit_breaker->post_request( $parsed );
+		$this->circuit_breaker->post_request( $parsed, $probe_lookup );
 		return $parsed;
 	}
 
