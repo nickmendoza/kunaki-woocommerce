@@ -43,8 +43,13 @@ class Kunaki_API_Client {
 	const PROBE_PRODUCT_ID = 'PX00LRNY2H';
 
 	/**
-	 * Shorter timeout for rate lookups — they block the customer's cart and
+	 * Shorter timeout for a customer's rate lookup — it blocks the cart and
 	 * checkout page, while order submissions run in the background.
+	 *
+	 * Not for the circuit breaker's probe lookup, which is sent in place of an
+	 * order and gets the order's TIMEOUT: given less, a Kunaki that answers
+	 * slower than this, but fast enough to take an order, would fail every
+	 * probe, and no order would be sent while the circuit is open.
 	 */
 	const RATES_TIMEOUT = 10;
 
@@ -98,7 +103,7 @@ class Kunaki_API_Client {
 
 		$xml .= '</ShippingOptions>';
 
-		$response = $this->send_request( $xml, self::RATES_TIMEOUT, $probe_lookup );
+		$response = $this->send_request( $xml, $probe_lookup ? self::TIMEOUT : self::RATES_TIMEOUT, $probe_lookup );
 
 		if ( is_wp_error( $response ) ) {
 			return $response;
@@ -182,6 +187,10 @@ class Kunaki_API_Client {
 	/**
 	 * The circuit breaker's probe: a rate lookup with nothing of the store's in
 	 * it and no credentials. Its failure can only mean Kunaki isn't answering.
+	 *
+	 * It is given as long to answer as the order it goes ahead of (TIMEOUT,
+	 * not a customer's RATES_TIMEOUT), so it never fails where the order
+	 * itself would have got through.
 	 *
 	 * @return array|WP_Error
 	 */

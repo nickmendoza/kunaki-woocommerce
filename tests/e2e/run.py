@@ -488,6 +488,8 @@ for mode in ['disable','enable']:
     print('--- the circuit breaker probes with a rate lookup while Kunaki stays down'); scen('probe_outage')
     print('--- one order Kunaki keeps failing, with the circuit open'); scen('probe_bad_order')
     print('--- Kunaki answers rate lookups but fails every order'); scen('probe_partial')
+    print('--- Kunaki answers too slowly for a customer\'s rate lookup, in time for an order'); scen('probe_slow')
+    print('--- a recovery check falls due after only the probe lookup has closed the circuit again'); scen('probe_relapse')
     print('--- the retry cron runs while a Retry is sending'); scen('retry_in_flight')
     print('--- an order cancelled while the retry cron has it in its batch'); scen('cancelled_mid_batch')
     print('--- a Retry killed while it waits for Kunaki'); scen('retry_killed')

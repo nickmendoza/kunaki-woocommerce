@@ -238,6 +238,14 @@ class Kunaki_Alerts {
 			if ( 'closed' !== $state['state'] ) {
 				return;
 			}
+			// Down again since, and closed now only by the breaker's probe
+			// lookup, which shows that Kunaki answers rate lookups, not that it
+			// takes orders. Not a recovery yet, and the outage stays flagged:
+			// the request that confirms the close fires the closed action
+			// again, and that queues a check of its own.
+			if ( ! empty( $state['unconfirmed'] ) ) {
+				return;
+			}
 			// Several recoveries may each have queued a check; only one reports.
 			if ( ! $this->release_outage_flag() ) {
 				return;

@@ -254,6 +254,43 @@ class AlertsTest extends KunakiTestCase {
 		$this->assertCount( 3, $this->mails );
 	}
 
+	/**
+	 * The breaker's probe lookup closes the circuit without reporting it: the
+	 * lookup shows that Kunaki answers rate lookups, not that it takes orders.
+	 * A check queued by an earlier recovery must not report on the strength of
+	 * that close. With lookups answered and every order failing, it sent
+	 * "Kunaki API recovered", and the next trip sent a second outage alert.
+	 */
+	public function test_recovery_check_does_not_report_a_circuit_closed_only_by_the_probe_lookup() {
+		$this->enable_alerts();
+		$alerts = new Kunaki_Alerts();
+
+		$alerts->handle_circuit_opened();          // Down: the outage alert.
+		$this->set_circuit( 'closed' );
+		$alerts->handle_circuit_closed();          // A request succeeds: recovery check queued.
+		$this->set_circuit( 'open' );
+		$alerts->handle_circuit_opened();          // Down again before the check.
+		$this->set_circuit( 'closed', true );      // The probe's lookup closes it. No action fires.
+		$this->run_jobs();                         // The check finds it closed, but by nothing that counts.
+
+		$this->assertCount( 1, $this->mails, 'Only the outage alert so far.' );
+		$this->assertSame( '[Test Store] Kunaki API outage detected', $this->mails[0]['subject'] );
+		$this->assertArrayHasKey( Kunaki_Alerts::OUTAGE_FLAG, $this->rows, 'Still the same outage.' );
+
+		$this->set_circuit( 'open' );
+		$alerts->handle_circuit_opened();          // It trips again: the same outage, no second alert.
+		$this->run_jobs();
+		$this->assertCount( 1, $this->mails );
+
+		$this->set_circuit( 'closed' );
+		$alerts->handle_circuit_closed();          // An order is sent: that confirms the close and queues its own check.
+		$this->run_jobs();
+
+		$this->assertCount( 2, $this->mails );
+		$this->assertSame( '[Test Store] Kunaki API recovered', $this->mails[1]['subject'] );
+		$this->assertArrayNotHasKey( Kunaki_Alerts::OUTAGE_FLAG, $this->rows );
+	}
+
 	public function test_undelivered_outage_alert_is_sent_again_at_the_next_failed_check() {
 		$this->enable_alerts();
 		$this->mail_return = false;
@@ -1638,8 +1675,12 @@ class AlertsTest extends KunakiTestCase {
 		$this->options[ Kunaki_Alerts::OPT_SLACK_WEBHOOK ] = $url;
 	}
 
-	private function set_circuit( $state ) {
-		$this->options['kunaki_wc_circuit_breaker'] = json_encode( array( 'state' => $state, 'failure_count' => 'open' === $state ? 5 : 0, 'last_failure_at' => time(), 'opened_at' => time() ) );
+	/**
+	 * @param string $state       The breaker's state.
+	 * @param bool   $unconfirmed Whether only the breaker's probe lookup has closed it.
+	 */
+	private function set_circuit( $state, $unconfirmed = false ) {
+		$this->options['kunaki_wc_circuit_breaker'] = json_encode( array( 'state' => $state, 'failure_count' => 'open' === $state ? 5 : 0, 'last_failure_at' => time(), 'opened_at' => time() ) + ( $unconfirmed ? array( 'unconfirmed' => true ) : array() ) );
 	}
 
 	private function add_order( $id, $meta = array(), $status = 'processing' ) {

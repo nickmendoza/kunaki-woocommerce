@@ -61,15 +61,17 @@ function probe_order($ids,$addr,$failed='mock outage',$queued=false){ sleep(1); 
 // mock writes its log with update_option(), whose cache a delete_option() in this process can leave stale.
 function probe_requests($prefix,$has=''){ global $wpdb; $log=maybe_unserialize($wpdb->get_var("SELECT option_value FROM {$wpdb->options} WHERE option_name='mock_kunaki_log'"));
  return count(array_filter((array)$log,fn($b)=>0===strpos($b,$prefix)&&(''===$has||false!==strpos($b,$has)))); }
-// 15 minutes pass for everything the plugin dates: the breaker, each order's failure time, the outage flag, and the
-// scheduled alerts. Then the alerts that are due run, the two crons run, and the alerts they queued that are due run.
-function probe_tick($orders){ global $wpdb; $d=900;
+// $d seconds pass for everything the plugin dates: the breaker, each order's failure time, the outage flag, and the
+// scheduled alerts. Nothing runs.
+function probe_shift($orders,$d=900){ global $wpdb;
  $s=json_decode((string)get_option('kunaki_wc_circuit_breaker'),true);
  if(is_array($s)){ foreach(['opened_at','last_failure_at','probe_at'] as $k) if(!empty($s[$k])) $s[$k]-=$d; update_option('kunaki_wc_circuit_breaker',wp_json_encode($s),false); }
  foreach($orders as $id){ $o=probe_fresh($id); $f=$o->get_meta('_kunaki_fulfillment_failed_at'); if($f){ $o->update_meta_data('_kunaki_fulfillment_failed_at',gmdate('c',strtotime($f)-$d)); $o->save_meta_data(); } }
  $wpdb->query($wpdb->prepare("UPDATE {$wpdb->options} SET option_value=option_value-%d WHERE option_name=%s",$d,Kunaki_Alerts::OUTAGE_FLAG));
  $wpdb->query($wpdb->prepare("UPDATE {$wpdb->prefix}actionscheduler_actions SET scheduled_date_gmt=scheduled_date_gmt - INTERVAL %d SECOND, scheduled_date_local=scheduled_date_local - INTERVAL %d SECOND WHERE status='pending' AND hook='kunaki_wc_send_alert'",$d,$d));
- wp_cache_flush(); probe_alerts(); do_action('kunaki_wc_sync_order_status'); do_action('kunaki_wc_retry_failed_orders'); probe_alerts(); }
+ wp_cache_flush(); }
+// 15 minutes pass. Then the alerts that are due run, the two crons run, and the alerts they queued that are due run.
+function probe_tick($orders){ probe_shift($orders); probe_alerts(); do_action('kunaki_wc_sync_order_status'); do_action('kunaki_wc_retry_failed_orders'); probe_alerts(); }
 function probe_alerts(){ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_send_alert','status'=>'pending','date'=>gmdate('Y-m-d H:i:s'),'date_compare'=>'<=','per_page'=>-1],'ids') as $a) ActionScheduler::runner()->process_action($a,'stage'); }
 // Whether a recovery check is waiting to run.
 function probe_recovery_queued(){ foreach(as_get_scheduled_actions(['hook'=>'kunaki_wc_send_alert','status'=>'pending','per_page'=>-1]) as $a) if(Kunaki_Alerts::EVENT_CIRCUIT_CLOSED===($a->get_args()[0]??'')) return true; return false; }
@@ -1331,6 +1333,68 @@ case 'probe_partial':
  t('probe partial: one outage email and one "could not be sent" per order', 1===probe_mails('Kunaki API outage detected') && 3===probe_mails('could not be sent'), $GLOBALS['mails']);
  t('probe partial: no "Kunaki API recovered" email, and no recovery check queued at any point', 0===probe_mails('Kunaki API recovered') && !$queued, [$GLOBALS['mails'],$queued]);
  remove_filter('pre_http_request',$partial,PHP_INT_MAX); probe_restore($saved,$orders);
+ break;
+case 'probe_slow':
+ // Kunaki answers, but slowly: a request given less than 15 seconds times out, as a customer's rate lookup (10
+ // seconds) would and an order (30) would not. The outage is reported, the circuit is open, two orders are retrying.
+ // The probe's lookup goes out in place of an order and is given as long. Given a customer's time, it failed on
+ // every run and no order was sent, however long Kunaki went on answering that way.
+ $saved=probe_setup(true);
+ $slow=function($pre,$args,$url){ return false!==strpos($url,'kunaki.com') && (int)$args['timeout']<15 ? new WP_Error('http_request_failed','cURL error 28: Operation timed out after '.(1000*(int)$args['timeout']).' milliseconds with 0 bytes received') : $pre; };
+ add_filter('pre_http_request',$slow,PHP_INT_MAX,3);
+ update_option('kunaki_wc_circuit_breaker',wp_json_encode(['state'=>'open','failure_count'=>5,'last_failure_at'=>time()-900,'opened_at'=>time()-900,'probe_at'=>0]),false);
+ $orders=[probe_order($ids,'1 St'),probe_order($ids,'2 St')];
+ probe_tick($orders);
+ $done=array_map(fn($id)=>probe_fresh($id)->get_meta('_kunaki_submitted'),$orders);
+ t('probe slow: the first run sends one rate lookup, then both orders, and closes the circuit', 1===probe_requests('<ShippingOptions>') && 2===probe_requests('<Order>') && ['yes','yes']===$done && 'closed'===(json_decode((string)get_option('kunaki_wc_circuit_breaker'),true)['state']??''), [probe_requests('<ShippingOptions>'),probe_requests('<Order>'),$done,get_option('kunaki_wc_circuit_breaker'),probe_fresh($orders[0])->get_meta('_kunaki_fulfillment_error')]);
+ probe_tick($orders);
+ t('probe slow: one "Kunaki API recovered" email follows, and nothing else', 1===probe_mails('Kunaki API recovered') && 1===count($GLOBALS['mails']), $GLOBALS['mails']);
+ // The scenario's own premise: a customer's lookup is still given the shorter time, and this Kunaki is too slow for it.
+ // With the circuit closed, whatever happened above, so that the lookup is sent.
+ delete_option('kunaki_wc_circuit_breaker');
+ $r=(new Kunaki_API_Client())->get_shipping_options('United States','NY','10001',[['product_id'=>'PXSIMPLE01','quantity'=>1]]);
+ t('probe slow: a customer\'s rate lookup is still given the shorter time, and times out', is_wp_error($r) && 'http_request_failed'===$r->get_error_code() && false!==strpos($r->get_error_message(),'after 10000 milliseconds'), is_wp_error($r)?$r->get_error_message():$r);
+ remove_filter('pre_http_request',$slow,PHP_INT_MAX); probe_restore($saved,$orders);
+ break;
+case 'probe_relapse':
+ // Kunaki answers rate lookups and HTTP 500 to every order, after a reported outage, with five orders retrying. A
+ // customer's rate lookup is the probe, as a real request: it closes the circuit and queues the recovery check, due
+ // 15 minutes on. Before then the retry cron's five orders trip the circuit again, and a new order's probe lookup
+ // closes it quietly. The check must not report a recovery on the strength of that close. It sent "Kunaki API
+ // recovered", and the next trip sent a second "Kunaki API outage detected", with no order accepted at any point.
+ // Once Kunaki takes orders again, the recovery is reported, once. The customer's lookup is the API client call
+ // the shipping method makes.
+ global $wpdb;
+ $saved=probe_setup(true);
+ $partial=function($pre,$args,$url){ return false!==strpos($url,'kunaki.com') && 0===strpos((string)$args['body'],'<Order>') ? ['headers'=>[],'body'=>'Server Error','response'=>['code'=>500,'message'=>'Internal Server Error'],'cookies'=>[]] : $pre; };
+ add_filter('pre_http_request',$partial,PHP_INT_MAX,3);
+ update_option('kunaki_wc_circuit_breaker',wp_json_encode(['state'=>'open','failure_count'=>5,'last_failure_at'=>time()-900,'opened_at'=>time()-900,'probe_at'=>0]),false);
+ $orders=[]; foreach(['1 St','2 St','3 St','4 St','5 St'] as $a) $orders[]=probe_order($ids,$a);
+ $cb=function(){ $s=json_decode((string)get_option('kunaki_wc_circuit_breaker'),true); return is_array($s)?$s:['state'=>'closed']; };
+ $flagged=function() use($wpdb){ return null!==$wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name=%s",Kunaki_Alerts::OUTAGE_FLAG)); };
+ // T: a customer's cart asks for rates.
+ $r=(new Kunaki_API_Client())->get_shipping_options('United States','NY','10001',[['product_id'=>'PXSIMPLE01','quantity'=>1]]);
+ t('probe relapse: a customer\'s rate lookup closes the circuit and queues the recovery check', !is_wp_error($r) && 'closed'===$cb()['state'] && probe_recovery_queued(), [is_wp_error($r)?$r->get_error_message():'answered',$cb(),probe_recovery_queued()]);
+ // T+1m: the retry cron sends the five orders. Five HTTP 500s trip the circuit.
+ probe_shift($orders,60); do_action('kunaki_wc_retry_failed_orders'); probe_alerts();
+ t('probe relapse: the retry cron\'s five orders fail and trip the circuit again', 5===probe_requests('<Order>') && 'open'===$cb()['state'], [probe_requests('<Order>'),$cb()]);
+ // T+7m: a new order is paid and its queued send runs. Its probe lookup closes the circuit quietly; the order fails.
+ probe_shift($orders,360); $g=probe_order($ids,'6 St','',true); $orders[]=$g; run_queue(); probe_alerts(); $s=$cb();
+ t('probe relapse: a new order\'s probe lookup closes the circuit quietly, and the order fails', 'closed'===$s['state'] && !empty($s['unconfirmed']) && 'Kunaki API returned HTTP 500'===probe_fresh($g)->get_meta('_kunaki_fulfillment_error'), [$s,probe_fresh($g)->get_meta('_kunaki_fulfillment_error')]);
+ // T+15m: the check queued at T is due.
+ probe_shift($orders,485); probe_alerts();
+ t('probe relapse: the recovery check reports nothing, and the outage stays flagged', 0===probe_mails('Kunaki API recovered') && $flagged(), [$GLOBALS['mails'],$flagged()]);
+ // T+31m: the orders are past their backoff. The circuit is closed, so they are sent, fail, and trip it once more.
+ probe_shift($orders,960); do_action('kunaki_wc_retry_failed_orders'); probe_alerts();
+ t('probe relapse: the next trip is the same outage: no second "Kunaki API outage detected"', 'open'===$cb()['state'] && 0===probe_mails('Kunaki API outage detected') && 0===probe_mails('Kunaki API recovered'), [$cb(),$GLOBALS['mails']]);
+ // Kunaki takes orders again. The orders still waiting are sent, which confirms the close and queues its own check.
+ remove_filter('pre_http_request',$partial,PHP_INT_MAX);
+ probe_tick($orders);
+ $sent=count(array_filter($orders,fn($id)=>'yes'===probe_fresh($id)->get_meta('_kunaki_submitted'))); $held=count(array_filter($orders,fn($id)=>'yes'===probe_fresh($id)->get_meta('_kunaki_fulfillment_exhausted')));
+ t('probe relapse: once Kunaki takes orders, the two still waiting are sent and a recovery check is queued', 2===$sent && 4===$held && probe_recovery_queued() && 0===probe_mails('Kunaki API recovered'), [$sent,$held,probe_recovery_queued(),$GLOBALS['mails']]);
+ probe_tick($orders);
+ t('probe relapse: then one "Kunaki API recovered" email, and the outage is no longer flagged', 1===probe_mails('Kunaki API recovered') && 0===probe_mails('Kunaki API outage detected') && !$flagged(), [$GLOBALS['mails'],$flagged()]);
+ probe_restore($saved,$orders);
  break;
 case 'retry_exhausted_race':
  // The retry cron decides "retries used up" for each order in its batch. An admin clicks Retry on an order that has used

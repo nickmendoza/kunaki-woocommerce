@@ -68,6 +68,30 @@ class APIClientTest extends KunakiTestCase {
 		$this->assertEmpty( $options );
 	}
 
+	/**
+	 * A customer's lookup holds up the cart and checkout page, so it is given
+	 * less time than an order. Only the circuit breaker's probe lookup, sent in
+	 * place of an order, gets the order's time.
+	 */
+	public function test_a_customers_rate_lookup_is_given_the_shorter_time() {
+		$this->mock_logger();
+		$body    = '<Response><ErrorCode>0</ErrorCode></Response>';
+		$timeout = null;
+		Functions\expect( 'wp_remote_post' )->once()->andReturnUsing( function ( $url, $args ) use ( &$timeout, $body ) {
+			$timeout = $args['timeout'];
+			return array( 'body' => $body );
+		} );
+		Functions\expect( 'wp_remote_retrieve_response_code' )->once()->andReturn( 200 );
+		Functions\expect( 'wp_remote_retrieve_body' )->once()->andReturn( $body );
+
+		( new Kunaki_API_Client( 'u', 'p', 'TEST' ) )->get_shipping_options( 'United States', 'CA', '90210', array(
+			array( 'product_id' => 'PXZZ111111', 'quantity' => 1 ),
+		) );
+
+		$this->assertSame( Kunaki_API_Client::RATES_TIMEOUT, $timeout );
+		$this->assertLessThan( Kunaki_API_Client::TIMEOUT, $timeout );
+	}
+
 	public function test_shipping_options_http_failure() {
 		$this->mock_logger();
 
@@ -574,6 +598,21 @@ class APIClientTest extends KunakiTestCase {
 	}
 
 	/**
+	 * The lookup is sent in place of the order, and is given as long to answer.
+	 * Given a customer's shorter time, a Kunaki that answered slower than that,
+	 * but fast enough to take an order, failed every probe: no order was sent
+	 * while the circuit was open, by the retry cron or by Retry.
+	 */
+	public function test_the_probe_lookup_is_given_as_long_to_answer_as_the_order() {
+		list( $result, $bodies, , $timeouts ) = $this->submit_with_circuit( $this->probe_due_state(), array( self::RATES, '<Response><ErrorCode>0</ErrorCode><OrderId>KUN4</OrderId></Response>' ) );
+
+		$this->assertSame( 'KUN4', $result );
+		$this->assertStringStartsWith( '<ShippingOptions>', $bodies[0] );
+		$this->assertStringStartsWith( '<Order>', $bodies[1] );
+		$this->assertSame( array( Kunaki_API_Client::TIMEOUT, Kunaki_API_Client::TIMEOUT ), $timeouts, 'The lookup, then the order.' );
+	}
+
+	/**
 	 * @dataProvider failed_lookups
 	 */
 	public function test_a_failed_lookup_turns_the_order_away_with_its_reason( $answer, $reason ) {
@@ -625,11 +664,12 @@ class APIClientTest extends KunakiTestCase {
 	 *
 	 * @param array|null $state   The breaker's stored state, or null for none (closed).
 	 * @param array      $answers One per request expected.
-	 * @return array The result, the request bodies, and the breaker's state after.
+	 * @return array The result, the request bodies, the breaker's state after, and each request's timeout.
 	 */
 	private function submit_with_circuit( $state, array $answers ) {
-		$store  = array( 'kunaki_wc_circuit_breaker' => null === $state ? '' : wp_json_encode( $state ) );
-		$bodies = array();
+		$store    = array( 'kunaki_wc_circuit_breaker' => null === $state ? '' : wp_json_encode( $state ) );
+		$bodies   = array();
+		$timeouts = array();
 		Functions\when( 'get_option' )->alias( function ( $key, $default = '' ) use ( &$store ) {
 			if ( 'kunaki_wc_debug_log' === $key ) {
 				return 'no';
@@ -642,9 +682,10 @@ class APIClientTest extends KunakiTestCase {
 		} );
 		Functions\when( 'wp_cache_delete' )->justReturn( true );
 		Functions\when( 'wc_get_logger' )->justReturn( Mockery::mock( 'WC_Logger' )->shouldIgnoreMissing() );
-		Functions\when( 'wp_remote_post' )->alias( function ( $url, $args ) use ( &$bodies, &$answers ) {
-			$bodies[] = $args['body'];
-			$answer   = array_shift( $answers );
+		Functions\when( 'wp_remote_post' )->alias( function ( $url, $args ) use ( &$bodies, &$timeouts, &$answers ) {
+			$bodies[]   = $args['body'];
+			$timeouts[] = $args['timeout'];
+			$answer     = array_shift( $answers );
 			if ( null === $answer ) {
 				throw new \RuntimeException( 'An unexpected request: ' . substr( $args['body'], 0, 40 ) );
 			}
@@ -682,7 +723,7 @@ class APIClientTest extends KunakiTestCase {
 		}
 
 		$this->assertSame( array(), $answers, 'Every answer was asked for.' );
-		return array( $result, $bodies, json_decode( (string) $store['kunaki_wc_circuit_breaker'], true ) ?: array( 'state' => 'closed' ) );
+		return array( $result, $bodies, json_decode( (string) $store['kunaki_wc_circuit_breaker'], true ) ?: array( 'state' => 'closed' ), $timeouts );
 	}
 
 	private function mock_successful_http_response_with_cb( $body, $cb = null ) {
