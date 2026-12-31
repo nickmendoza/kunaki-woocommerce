@@ -143,7 +143,10 @@ class ShippingMethodTest extends KunakiTestCase {
 		$this->assertEmpty( $shipping->get_rates_added() );
 	}
 
-	public function test_empty_postcode_still_queries_api() {
+	/**
+	 * Hong Kong has no postal codes, so a blank one is a complete address.
+	 */
+	public function test_empty_postcode_still_queries_api_for_a_country_without_them() {
 		Functions\when( 'get_post_meta' )->justReturn( 'PXZZ111111' );
 		Functions\when( 'get_transient' )->justReturn( false );
 		Functions\when( 'set_transient' )->justReturn( true );
@@ -158,10 +161,67 @@ class ShippingMethodTest extends KunakiTestCase {
 
 		$shipping = new WC_Shipping_Kunaki();
 		$shipping->calculate_shipping( $this->build_package(
-			array( array( 'product_id' => 10, 'quantity' => 1 ) ), 'US', 'CA', ''
+			array( array( 'product_id' => 10, 'quantity' => 1 ) ), 'HK', '', ''
 		) );
 
 		$this->assertCount( 1, $shipping->get_rates_added() );
+	}
+
+	/**
+	 * WooCommerce gives a new visitor the store's country and state but no
+	 * postal code. Kunaki answers that with "PostalCode element is missing".
+	 *
+	 * @dataProvider addresses_missing_their_postcode
+	 */
+	public function test_us_and_canada_without_a_postcode_skip_the_api_call( $country, $state, $postcode ) {
+		Functions\when( 'get_post_meta' )->justReturn( 'PXZZ111111' );
+		Functions\when( 'get_transient' )->justReturn( false );
+		$this->mock_wc_countries();
+		Functions\expect( 'wp_remote_post' )->never();
+		Functions\expect( 'set_transient' )->never();
+
+		$shipping = new WC_Shipping_Kunaki();
+		$shipping->calculate_shipping( $this->build_package(
+			array( array( 'product_id' => 10, 'quantity' => 1 ) ), $country, $state, $postcode
+		) );
+
+		$this->assertEmpty( $shipping->get_rates_added() );
+	}
+
+	public function addresses_missing_their_postcode() {
+		return array(
+			'US, empty'    => array( 'US', 'TX', '' ),
+			'US, a space'  => array( 'US', 'TX', ' ' ),
+			'US, null'     => array( 'US', 'TX', null ),
+			'Canada, empty' => array( 'CA', 'ON', '' ),
+		);
+	}
+
+	public function test_canada_with_a_postcode_queries_api() {
+		Functions\when( 'get_post_meta' )->justReturn( 'PXZZ111111' );
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+		$this->mock_wc_countries();
+
+		$captured_xml = null;
+		$xml = '<Response><ErrorCode>0</ErrorCode>
+			<Option><Description>Standard</Description><DeliveryTime>10 days</DeliveryTime><Price>7.00</Price></Option>
+		</Response>';
+		Functions\expect( 'wp_remote_post' )->once()
+			->andReturnUsing( function ( $url, $args ) use ( &$captured_xml, $xml ) {
+				$captured_xml = $args['body'];
+				return array( 'body' => $xml );
+			} );
+		Functions\expect( 'wp_remote_retrieve_response_code' )->andReturn( 200 );
+		Functions\expect( 'wp_remote_retrieve_body' )->andReturn( $xml );
+
+		$shipping = new WC_Shipping_Kunaki();
+		$shipping->calculate_shipping( $this->build_package(
+			array( array( 'product_id' => 10, 'quantity' => 1 ) ), 'CA', 'ON', 'M5V 3L9'
+		) );
+
+		$this->assertCount( 1, $shipping->get_rates_added() );
+		$this->assertStringContainsString( '<PostalCode>M5V 3L9</PostalCode>', $captured_xml );
 	}
 
 	public function test_non_us_ca_sends_empty_state() {
@@ -379,7 +439,7 @@ class ShippingMethodTest extends KunakiTestCase {
 	private function mock_wc_countries() {
 		$wc_countries = Mockery::mock( 'WC_Countries' );
 		$wc_countries->shouldReceive( 'get_countries' )->andReturn( array(
-			'US' => 'United States', 'CA' => 'Canada', 'GB' => 'United Kingdom',
+			'US' => 'United States', 'CA' => 'Canada', 'GB' => 'United Kingdom', 'HK' => 'Hong Kong',
 		) );
 		$wc = Mockery::mock( 'WooCommerce' );
 		$wc->countries = $wc_countries;

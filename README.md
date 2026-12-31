@@ -94,7 +94,7 @@ Update notices come with the release ZIP. A copy installed from a git clone, or 
 | Mode | `Test` (no real orders manufactured) or `Live` (production) |
 | Sync Interval | How often to poll Kunaki for status updates (default: 15 min, range: 5--1440 min) |
 | Max Retry Attempts | Maximum total attempts for a failed submission before requiring manual intervention (default: 3, range: 1--10) |
-| Debug Logging | Log full API requests/responses (credentials redacted) to WooCommerce > Status > Logs |
+| Debug Logging | Log API requests/responses to WooCommerce > Status > Logs. The Kunaki login and the customer's name, company, street address and city are left out of the logged requests |
 | Failure Threshold | Number of consecutive API failures before the circuit breaker trips (default: 5, range: 2--20) |
 | Cooldown Period | Minutes to wait before allowing a probe request after the circuit trips (default: 5, range: 1--60 min) |
 | Remove Data on Uninstall | Also delete Kunaki order IDs, tracking details, and product IDs when the plugin is deleted (default: off, so order history is kept) |
