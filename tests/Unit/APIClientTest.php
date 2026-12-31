@@ -398,7 +398,7 @@ class APIClientTest extends KunakiTestCase {
 
 	public function test_redact_credentials() {
 		$client = new Kunaki_API_Client( 'u', 'p', 'TEST' );
-		$ref    = new \ReflectionMethod( Kunaki_API_Client::class, 'redact_credentials' );
+		$ref    = new \ReflectionMethod( Kunaki_API_Client::class, 'redact_for_log' );
 		if ( PHP_VERSION_ID < 80100 ) {
 			$ref->setAccessible( true );
 		}
@@ -411,6 +411,65 @@ class APIClientTest extends KunakiTestCase {
 		$this->assertStringNotContainsString( 'me@example.com', $result );
 		$this->assertStringNotContainsString( 's3cr3t', $result );
 		$this->assertStringContainsString( '<Mode>LIVE</Mode>', $result );
+	}
+
+	/**
+	 * With debug logging on, the log gets an order without the customer's name
+	 * and street address. Kunaki gets all of it.
+	 */
+	public function test_order_is_logged_without_the_customers_details_but_sent_with_them() {
+		Functions\when( 'get_option' )->alias( function ( $key, $default = '' ) {
+			return 'kunaki_wc_debug_log' === $key ? 'yes' : $default;
+		} );
+
+		$logged = '';
+		$logger = Mockery::mock( 'WC_Logger' );
+		$logger->shouldReceive( 'log' )->andReturnUsing( function ( $level, $entry ) use ( &$logged ) {
+			$data = json_decode( $entry, true );
+			if ( 'API request.' === $data['message'] ) {
+				$logged .= $data['body'];
+			}
+		} );
+		Functions\when( 'wc_get_logger' )->justReturn( $logger );
+
+		$sent = '';
+		$xml  = '<Response><ErrorCode>0</ErrorCode><OrderId>KUN123456</OrderId></Response>';
+		Functions\expect( 'wp_remote_post' )->once()
+			->andReturnUsing( function ( $url, $args ) use ( &$sent, $xml ) {
+				$sent = $args['body'];
+				return array( 'body' => $xml );
+			} );
+		Functions\when( 'wp_remote_retrieve_response_code' )->justReturn( 200 );
+		Functions\when( 'wp_remote_retrieve_body' )->justReturn( $xml );
+
+		$client = new Kunaki_API_Client( 'user@test.com', 's3cr3t', 'LIVE' );
+		$client->submit_order(
+			array(
+				'name' => 'Jordan Example', 'company' => 'Example Films', 'address_1' => '123 Main St',
+				'address_2' => "Unit 4\nRear door", 'city' => 'Beverly Hills', 'state' => 'CA',
+				'postcode' => '90210', 'country' => 'United States',
+			),
+			'USPS Priority',
+			array( array( 'product_id' => 'PXZZ111111', 'quantity' => 1 ) )
+		);
+
+		foreach ( array( 'Jordan Example', 'Example Films', '123 Main St', 'Unit 4', 'Rear door', 'Beverly Hills' ) as $detail ) {
+			$this->assertStringContainsString( $detail, $sent );
+			$this->assertStringNotContainsString( $detail, $logged );
+		}
+		$this->assertStringNotContainsString( 'user@test.com', $logged );
+		$this->assertStringNotContainsString( 's3cr3t', $logged );
+
+		// What a shipping problem is diagnosed from stays readable.
+		foreach ( array(
+			'<State_Province>CA</State_Province>',
+			'<PostalCode>90210</PostalCode>',
+			'<Country>United States</Country>',
+			'<ShippingDescription>USPS Priority</ShippingDescription>',
+			'<ProductId>PXZZ111111</ProductId>',
+		) as $kept ) {
+			$this->assertStringContainsString( $kept, $logged );
+		}
 	}
 
 	public function test_product_image_url_default_view() {

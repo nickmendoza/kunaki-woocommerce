@@ -328,7 +328,7 @@ class Kunaki_API_Client {
 			return $allowed;
 		}
 
-		Kunaki_Logger::debug( 'API request.', array( 'body' => $this->redact_credentials( $xml ) ) );
+		Kunaki_Logger::debug( 'API request.', array( 'body' => $this->redact_for_log( $xml ) ) );
 
 		$response = wp_remote_post( self::ENDPOINT, array(
 			'timeout' => $timeout,
@@ -416,14 +416,18 @@ class Kunaki_API_Client {
 	}
 
 	/**
-	 * Redact sensitive credentials from XML for logging.
+	 * Redact the Kunaki login and the customer's details from XML for logging.
+	 *
+	 * The state, postal code and country stay: a shipping problem can't be
+	 * diagnosed from the log without them.
 	 *
 	 * @param string $xml Raw XML string.
-	 * @return string XML with credentials replaced by [REDACTED].
+	 * @return string XML with those values replaced by [REDACTED].
 	 */
-	private function redact_credentials( $xml ) {
-		$xml = preg_replace( '/<UserId>.*?<\/UserId>/', '<UserId>[REDACTED]</UserId>', $xml );
-		$xml = preg_replace( '/<Password>.*?<\/Password>/', '<Password>[REDACTED]</Password>', $xml );
+	private function redact_for_log( $xml ) {
+		foreach ( array( 'UserId', 'Password', 'Name', 'Company', 'Address1', 'Address2', 'City' ) as $tag ) {
+			$xml = preg_replace( "/<{$tag}>.*?<\/{$tag}>/s", "<{$tag}>[REDACTED]</{$tag}>", $xml );
+		}
 		return $xml;
 	}
 }
