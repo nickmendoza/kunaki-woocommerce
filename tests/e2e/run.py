@@ -23,7 +23,18 @@ ids=json.loads(wp('option','get','stage_ids','--format=json'))
 ADDR={'shipping_address':{'first_name':'A','last_name':'B','address_1':'1 St','city':'NYC','state':'NY','postcode':'10001','country':'US'},'billing_address':{'first_name':'A','last_name':'B','address_1':'1 St','city':'NYC','state':'NY','postcode':'10001','country':'US','email':'c@example.test'}}
 def browser():
     return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+def browser_address(b):
+    # The Store API takes a browser's session cookie with the nonce it hands out.
+    n=b.open(B+'/wp-json/wc/store/v1/cart',timeout=60).headers['Nonce']
+    return json.loads(b.open(urllib.request.Request(B+'/wp-json/wc/store/v1/cart/update-customer',data=json.dumps(ADDR).encode(),headers={'Content-Type':'application/json','Nonce':n}),timeout=60).read())
 def checkout_flow():
+    print('--- a new visitor, before and after they give a postal code')
+    wp('option','update','mock_kunaki_mode','ok'); clear(); wp('option','delete','mock_kunaki_log')
+    v=browser(); v.open(B+f'/?add-to-cart={ids["disc"]}',timeout=60).read(); v.open(B+'/cart/',timeout=60).read()
+    c=json.loads(v.open(B+'/wp-json/wc/store/v1/cart',timeout=60).read()); a=c['shipping_address']
+    t('new visitor: the disc is in the cart, with the store country and no postal code',c['items_count']==1 and a['country']=='US' and a['postcode']=='',(c['items_count'],a))
+    log=json.loads(wp('option','get','mock_kunaki_log','--format=json') or '[]'); t('new visitor: Kunaki is not asked for rates without a postal code',log==[],log)
+    c=browser_address(v); t('new visitor: rates appear once there is a postal code',len(rates(c))==1,c.get('shipping_rates'))
     print('--- outage and recovery, Store API + block pages')
     wp('option','update','mock_kunaki_mode','down'); clear()
     s=Store(); s.req('GET','/cart'); s.req('POST','/cart/add-item',{'id':ids['disc'],'quantity':1}); c=s.req('POST','/cart/update-customer',ADDR)
@@ -38,6 +49,7 @@ def checkout_flow():
     c=s.req('GET','/cart'); t('rates return after recovery with NO cart or address change',len(rates(c))==1,c.get('shipping_rates'))
     html=b.open(B+'/checkout/',timeout=60).read().decode(); t('notice gone after recovery','temporarily unavailable' not in html)
     print('--- rates cached before an outage')
+    c=browser_address(b); t('the customer has rates before the outage',len(rates(c))==1,c.get('shipping_rates'))
     wp('option','update','mock_kunaki_mode','down'); wp('eval','set_transient("kunaki_wc_rates_unavailable",time(),120);')
     html=b.open(B+'/checkout/',timeout=60).read().decode(); t('customer with working cached rates sees no false notice','temporarily unavailable' not in html)
     wp('option','update','mock_kunaki_mode','ok'); clear()

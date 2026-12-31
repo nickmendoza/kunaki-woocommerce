@@ -11,7 +11,10 @@ add_filter( 'pre_http_request', function ( $pre, $args, $url ) {
 	$body = (string) $args['body'];
 	$log  = get_option( 'mock_kunaki_log', array() ); $log[] = $body; update_option( 'mock_kunaki_log', $log, false );
 	if ( 'down' === get_option( 'mock_kunaki_mode', 'ok' ) ) { return new WP_Error( 'http_request_failed', 'mock outage' ); }
-	if ( 0 === strpos( $body, '<ShippingOptions' ) ) {
+	if ( 0 === strpos( $body, '<ShippingOptions' ) && preg_match( '#<Country>(United States|Canada)</Country>#', $body ) && false !== strpos( $body, '<PostalCode></PostalCode>' ) ) {
+		// What the real Kunaki answers to a US address without a postal code.
+		$r = '<Response><ErrorCode>6</ErrorCode><ErrorText>PostalCode element is missing</ErrorText></Response>';
+	} elseif ( 0 === strpos( $body, '<ShippingOptions' ) ) {
 		// A dearer option listed first, only when a scenario asks for it: the
 		// checkout checks expect exactly one rate.
 		$dearer = get_option( 'mock_kunaki_two_rates' ) ? '<Option><Description>UPS Ground</Description><DeliveryTime>1-5 business days</DeliveryTime><Price>9.80</Price></Option>' : '';
