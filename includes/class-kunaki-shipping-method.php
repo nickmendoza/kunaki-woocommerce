@@ -95,6 +95,13 @@ class WC_Shipping_Kunaki extends WC_Shipping_Method {
 			return;
 		}
 
+		// WooCommerce gives a new visitor the store's country and state but no
+		// postal code, and Kunaki rejects a US or Canadian lookup without one.
+		// Other countries are still asked about: some have no postal codes.
+		if ( in_array( $country_code, array( 'US', 'CA' ), true ) && '' === trim( (string) $postal_code ) ) {
+			return;
+		}
+
 		// Check transient cache.
 		$cache_key = 'kunaki_ship_' . md5( $country . $state . $postal_code . wp_json_encode( $kunaki_products ) );
 		$cached    = get_transient( $cache_key );
