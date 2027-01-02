@@ -201,10 +201,11 @@ class AlertsTest extends KunakiTestCase {
 		$this->run_jobs();
 
 		$this->set_circuit( 'closed' );
+		$before = time();
 		$alerts->handle_circuit_closed();
 
 		$this->assertCount( 1, $this->jobs );
-		$this->assertGreaterThanOrEqual( time() + Kunaki_Alerts::RECOVERY_DELAY, $this->jobs[0]['when'] );
+		$this->assertGreaterThanOrEqual( $before + Kunaki_Alerts::RECOVERY_DELAY, $this->jobs[0]['when'] );
 		$this->run_jobs();
 
 		$this->assertCount( 2, $this->mails );
@@ -585,6 +586,7 @@ class AlertsTest extends KunakiTestCase {
 		) );
 		$this->rows['_kunaki_lock_42'] = (string) ( time() + 300 );
 		$alerts = new Kunaki_Alerts();
+		$before = time();
 
 		$alerts->execute_send( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED, 2 );
 
@@ -594,7 +596,7 @@ class AlertsTest extends KunakiTestCase {
 		$this->assertSame( array( Kunaki_Alerts::EVENT_ORDER, 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED, 2 ), array_slice( $this->jobs[0]['args'], 0, 4 ) );
 		$this->assertMatchesRegularExpression( '/^[0-9a-f]{32}$/', $this->jobs[0]['args'][4], 'Carries the failure record as it was when put off, hashed: no error text in the job.' );
 		$this->assertContains( 'orders', \WC_Cache_Helper::$invalidated, 'Read past the cache: the sender saved the order just now.' );
-		$this->assertGreaterThanOrEqual( time() + \Kunaki_Order_Fulfillment::LOCK_TTL, $this->jobs[0]['when'] );
+		$this->assertGreaterThanOrEqual( $before + \Kunaki_Order_Fulfillment::LOCK_TTL, $this->jobs[0]['when'] );
 		$this->assertTrue( $this->logged( 'Order alert put off' ) );
 	}
 
@@ -909,13 +911,14 @@ class AlertsTest extends KunakiTestCase {
 		$this->add_order( 42 );
 		$this->mail_return = false;
 
+		$before = time();
 		( new Kunaki_Alerts() )->handle_order_needs_attention( 42, Kunaki_Alerts::REASON_RETRIES_EXHAUSTED );
 		$this->run_jobs();
 
 		$this->assertCount( 1, $this->jobs, 'Nothing else would bring this alert back.' );
 		$this->assertSame( Kunaki_Alerts::SEND_ACTION, $this->jobs[0]['hook'] );
 		$this->assertSame( array( 'order_needs_attention', 42, 'retries_exhausted', 1 ), $this->jobs[0]['args'] );
-		$this->assertGreaterThanOrEqual( time() + Kunaki_Alerts::RESEND_DELAY, $this->jobs[0]['when'] );
+		$this->assertGreaterThanOrEqual( $before + Kunaki_Alerts::RESEND_DELAY, $this->jobs[0]['when'] );
 
 		$this->mail_return = true;
 		$this->run_jobs();
@@ -1064,12 +1067,13 @@ class AlertsTest extends KunakiTestCase {
 		$this->options['kunaki_wc_decrypt_failed'] = 'yes';
 		$this->mail_return                         = false;
 
+		$before = time();
 		( new Kunaki_Alerts() )->handle_password_decrypt_failed();
 		$this->run_jobs();
 
 		$this->assertCount( 1, $this->jobs, 'Nothing else would bring this alert back.' );
 		$this->assertSame( array( 'password_unreadable', 0, '', 1 ), $this->jobs[0]['args'] );
-		$this->assertGreaterThanOrEqual( time() + Kunaki_Alerts::RESEND_DELAY, $this->jobs[0]['when'] );
+		$this->assertGreaterThanOrEqual( $before + Kunaki_Alerts::RESEND_DELAY, $this->jobs[0]['when'] );
 
 		$this->mail_return = true;
 		$this->run_jobs();
@@ -1181,12 +1185,13 @@ class AlertsTest extends KunakiTestCase {
 		$this->options[ Kunaki_Catch_Up::NOTICE_OPTION ] = 3;
 		$this->mail_return                               = false;
 
+		$before = time();
 		( new Kunaki_Alerts() )->handle_catch_up_orders_held();
 		$this->run_jobs();
 
 		$this->assertCount( 1, $this->jobs, 'Nothing else would bring this alert back.' );
 		$this->assertSame( array( 'catch_up_orders_held', 0, '', 1 ), $this->jobs[0]['args'] );
-		$this->assertGreaterThanOrEqual( time() + Kunaki_Alerts::RESEND_DELAY, $this->jobs[0]['when'] );
+		$this->assertGreaterThanOrEqual( $before + Kunaki_Alerts::RESEND_DELAY, $this->jobs[0]['when'] );
 
 		$this->mail_return = true;
 		$this->run_jobs();
